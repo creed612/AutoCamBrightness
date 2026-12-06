@@ -30,11 +30,18 @@ internal sealed class GuiForm : Form
     private bool _startupWakeActive;
     private bool _periodicTaskActive;
     private readonly SemaphoreSlim _taskOpLock = new(1, 1);
+    private readonly Icon? _appIcon;
 
     public GuiForm(AppConfig config)
     {
         _config = config;
         Theme.ApplyThemePreference(_config.ThemePreference);
+
+        _appIcon = LoadAppIcon();
+        if (_appIcon is not null)
+        {
+            Icon = _appIcon;
+        }
 
         AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.CenterScreen;
@@ -470,6 +477,29 @@ internal sealed class GuiForm : Form
         }
     }
 
+    private static Icon? LoadAppIcon()
+    {
+        try
+        {
+            using var stream = typeof(GuiForm).Assembly.GetManifestResourceStream("AutoCamBrightness.app.ico");
+            if (stream is not null)
+            {
+                return new Icon(stream);
+            }
+
+            if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) && File.Exists(Environment.ProcessPath))
+            {
+                return Icon.ExtractAssociatedIcon(Environment.ProcessPath);
+            }
+        }
+        catch
+        {
+            // Ignore icon load errors; fall back to default window icon
+        }
+
+        return null;
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
@@ -477,6 +507,7 @@ internal sealed class GuiForm : Form
             Theme.ThemeChanged -= OnThemeChanged;
             _taskOpLock.Dispose();
             _brightnessPreview.Dispose();
+            _appIcon?.Dispose();
         }
         base.Dispose(disposing);
     }

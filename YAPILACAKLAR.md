@@ -81,6 +81,13 @@ Akış: Antigravity kodlar → Claude inceler → kullanıcı en son sonucu ince
 - [x] p12: kapsül pencereye sığıyor (normal + tam ekran ekran görüntüsüyle doğrulandı)
 - [x] p12: öğrenilen noktayla çelişen eski noktalar siliniyor (selftest örneği geçiyor)
 
+## Paket 13 — Kurulum dosyası — BİTTİ, canlı doğrulandı
+- [x] Simge (assets\app.ico, tools\make-icon.ps1), sürüm 2.0.0
+- [x] .NET gerektirmeyen tek dosya exe; Inno Setup ile dist-setup\AutoCamBrightness-Setup-2.0.0.exe (~45 MB)
+- [x] Yönetici izni yok; Başlat menüsü kısayolları; açılış görevi kurulan exe'ye; kaldırınca ayarlar korunur
+- [x] Açık uygulama kurulum/kaldırmada önce normal, gerekirse zorla kapatılıyor
+- Yeniden üretmek için: build-setup.ps1
+
 ## Paket 8 — İPTAL (kullanıcı: saat profili ve ekstra karartma gerek yok)
 
 ## Yeniden kalibrasyon gereken değişiklikler (ışıkla birlikte yapılacak)
