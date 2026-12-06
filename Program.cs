@@ -7,11 +7,46 @@ namespace AutoCamBrightness;
 /// <summary>Small persisted runtime state (cooldown + manual override tracking).</summary>
 internal sealed class RunState
 {
+    public const long PendingLearnMaxAgeMs = 24L * 60 * 60 * 1000;
+    public const long MeasurementFreshMaxAgeMs = 15L * 60 * 1000;
+
     public long LastRunUnixMs { get; set; }
     public int LastAppliedBrightness { get; set; } = -1;
     public long ManualOverrideUntilUnixMs { get; set; }
+    public double LastMeasuredEffectiveY { get; set; } = -1;
+    public double LastMeasuredLux { get; set; } = -1;
+    public long LastMeasuredUnixMs { get; set; }
+    public int PendingLearnBrightness { get; set; } = -1;
+    public double PendingLearnEffectiveY { get; set; } = -1;
+    public double PendingLearnLux { get; set; } = -1;
+    public long PendingLearnUnixMs { get; set; }
+    public long PendingLearnMeasuredUnixMs { get; set; }
 
-    private static string FilePath => Path.Combine(AppConfig.AppDirectory, "state.json");
+    public bool HasFreshLastMeasurement(long nowMs)
+    {
+        if (LastMeasuredEffectiveY < 0 || LastMeasuredLux < 0 || LastMeasuredUnixMs <= 0) return false;
+        long ageMs = nowMs - LastMeasuredUnixMs;
+        return ageMs >= 0 && ageMs <= MeasurementFreshMaxAgeMs;
+    }
+
+    public bool HasValidPendingLearn(long nowMs)
+    {
+        if (PendingLearnBrightness is < 0 or > 100) return false;
+        if (PendingLearnEffectiveY < 0 || PendingLearnLux < 0 || PendingLearnUnixMs <= 0) return false;
+        long ageMs = nowMs - PendingLearnUnixMs;
+        return ageMs >= 0 && ageMs < PendingLearnMaxAgeMs;
+    }
+
+    public void ClearPendingLearn()
+    {
+        PendingLearnBrightness = -1;
+        PendingLearnEffectiveY = -1;
+        PendingLearnLux = -1;
+        PendingLearnUnixMs = 0;
+        PendingLearnMeasuredUnixMs = 0;
+    }
+
+    private static string FilePath => Path.Combine(AppConfig.DataDirectory, "state.json");
 
     public static RunState Load()
     {
@@ -33,7 +68,7 @@ internal sealed class RunState
     {
         try
         {
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(this));
+            AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(this), AtomicFile.Utf8NoBom);
         }
         catch
         {
@@ -66,11 +101,19 @@ internal static class Program
     [DllImport("user32.dll")]
     private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
-    private static long NowMs => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    internal static long NowMs => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     [STAThread]
     private static int Main(string[] args)
     {
+        bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
+
+        if (Has("--selftest-bounds"))
+        {
+            AttachParentConsoleIfNeeded();
+            return RunSelftestBounds();
+        }
+
         var config = AppConfig.LoadOrCreate();
 
         for (int i = 0; i < args.Length - 1; i++)
@@ -82,7 +125,11 @@ internal static class Program
             }
         }
 
-        bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
+        if (Has("--camera-in-use"))
+        {
+            AttachParentConsoleIfNeeded();
+            return RunCameraInUseCheck(config);
+        }
 
         if (Has("--help") || Has("-h") || Has("/?"))
         {
@@ -105,7 +152,7 @@ internal static class Program
 
         if (args.Length == 0 || Has("--gui") || Has("--panel"))
         {
-            System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.SystemAware);
+            System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
             System.Windows.Forms.Application.EnableVisualStyles();
             System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
             System.Windows.Forms.Application.Run(new GuiForm(config));
@@ -170,8 +217,24 @@ internal static class Program
             Thread.Sleep(config.WakeDelayMs);
         }
 
-        if (!WebcamLightSensor.TryMeasure(config, out var measurement, out string? camError) || measurement is null)
+        if (isAuto && CameraUsageDetector.IsCameraInUseByOtherApp(config))
         {
+            string skipMsg = $"[SKIP] camera busy ({triggerReason}): {WebcamLightSensor.GetCameraBusyMessage()}";
+            WriteVerbose(isVerbose, skipMsg);
+            Log(config, skipMsg);
+            return 0;
+        }
+
+        if (!WebcamLightSensor.TryMeasure(config, out var measurement, out string? camError, out bool cameraBusy) || measurement is null)
+        {
+            if (cameraBusy)
+            {
+                string skipMsg = $"[SKIP] camera busy ({triggerReason}): {camError}";
+                WriteVerbose(isVerbose, skipMsg);
+                Log(config, skipMsg);
+                return 0;
+            }
+
             string msg = I18n.T(
                 $"[ERR] Webcam measurement failed ({triggerReason}): {camError}",
                 $"[ERR] Webcam ölçümü başarısız ({triggerReason}): {camError}");
@@ -183,18 +246,26 @@ internal static class Program
         int targetBrightness = config.EvaluateTargetBrightness(measurement);
         bool gotCurrent = BrightnessController.TryGetBrightness(out int currentBrightness, out string? getErr);
 
+        string bracketStr = FormatBracketSteps(measurement.ExtendedExposureSteps, measurement.BracketSkipped);
+        string effDetailEn = measurement.UnclampedEffectiveY > 255.05
+            ? $"{measurement.EffectiveY:F1} (unclamped {measurement.UnclampedEffectiveY:F1}, 0..255)"
+            : $"{measurement.EffectiveY:F1} (0..255)";
+        string effDetailTr = measurement.UnclampedEffectiveY > 255.05
+            ? $"{measurement.EffectiveY:F1} (kısıtsız {measurement.UnclampedEffectiveY:F1}, 0..255)"
+            : $"{measurement.EffectiveY:F1} (0..255)";
+
         WriteVerbose(isVerbose, I18n.T(
             $"Camera            : {measurement.CameraName} ({measurement.Width}x{measurement.Height})",
             $"Kamera            : {measurement.CameraName} ({measurement.Width}x{measurement.Height})"));
         WriteVerbose(isVerbose, I18n.T(
-            $"Exposure Mode     : {(measurement.UsedManualExposure ? $"Fixed Manual ({measurement.ExposureValue})" : $"Auto AE ({measurement.ExposureValue?.ToString() ?? "N/A"})")}",
-            $"Pozlama Modu      : {(measurement.UsedManualExposure ? $"Sabit Manuel ({measurement.ExposureValue})" : $"Otomatik AE ({measurement.ExposureValue?.ToString() ?? "N/A"})")}"));
+            $"Exposure Mode     : {(measurement.UsedManualExposure ? $"Fixed Manual ({measurement.ExposureValue}, Bracket={bracketStr})" : $"Auto AE ({measurement.ExposureValue?.ToString() ?? "N/A"})")}",
+            $"Pozlama Modu      : {(measurement.UsedManualExposure ? $"Sabit Manuel ({measurement.ExposureValue}, Adım={bracketStr})" : $"Otomatik AE ({measurement.ExposureValue?.ToString() ?? "N/A"})")}"));
         WriteVerbose(isVerbose, I18n.T(
-            $"Raw Luminance Y   : Avg={measurement.RawMeanY:F1} | Periphery={measurement.PeripheryMeanY:F1} | Center={measurement.CenterMeanY:F1} | Effective={measurement.EffectiveY:F1} (0..255)",
-            $"Ham Parlaklık Y   : Ort={measurement.RawMeanY:F1} | Çevre={measurement.PeripheryMeanY:F1} | Merkez={measurement.CenterMeanY:F1} | Efektif={measurement.EffectiveY:F1} (0..255)"));
+            $"Raw Luminance Y   : Raw={measurement.RawUnnormalizedY:F1} | Avg={measurement.RawMeanY:F1} | Base={measurement.BaseEffectiveY:F1} | Periphery={measurement.PeripheryMeanY:F1} | Center={measurement.CenterMeanY:F1} | Effective={effDetailEn}",
+            $"Ham Parlaklık Y   : Ham={measurement.RawUnnormalizedY:F1} | Ort={measurement.RawMeanY:F1} | Temel={measurement.BaseEffectiveY:F1} | Çevre={measurement.PeripheryMeanY:F1} | Merkez={measurement.CenterMeanY:F1} | Efektif={effDetailTr}"));
         WriteVerbose(isVerbose, I18n.T(
-            $"Noise / Shadows   : Noise={measurement.TemporalNoise:F2} | DarkPixels={measurement.DarkPixelRatio:P0}",
-            $"Gürültü / Karanlık: Noise={measurement.TemporalNoise:F2} | KoyuPiksel={measurement.DarkPixelRatio:P0}"));
+            $"Noise / Quality   : Noise={measurement.TemporalNoise:F2} | DarkPixels={measurement.DarkPixelRatio:P0} | Clipped={measurement.ClippedFraction * 100.0:F1}% | Spread={measurement.FrameSpread * 100.0:F1}%",
+            $"Gürültü / Kalite  : Noise={measurement.TemporalNoise:F2} | KoyuPiksel={measurement.DarkPixelRatio:P0} | Kırpılan=%{measurement.ClippedFraction * 100.0:F1} | Yayılım=%{measurement.FrameSpread * 100.0:F1}"));
         WriteVerbose(isVerbose, I18n.T(
             $"Estimated Light   : ~{measurement.EstimatedLux:F1} Lux  ({measurement.ElapsedMs} ms)",
             $"Tahmini Işık      : ~{measurement.EstimatedLux:F1} Lux  ({measurement.ElapsedMs} ms)"));
@@ -213,13 +284,17 @@ internal static class Program
             return 0;
         }
 
-        if (gotCurrent && Math.Abs(targetBrightness - currentBrightness) < config.MinChangeThreshold)
+        int effectiveThreshold = isPeriodic
+            ? Math.Max(config.MinChangeThreshold, config.PeriodicMinChangePercent)
+            : config.MinChangeThreshold;
+
+        if (gotCurrent && Math.Abs(targetBrightness - currentBrightness) < effectiveThreshold)
         {
-            RecordApplied(state, currentBrightness);
+            RecordApplied(state, currentBrightness, measurement);
             WriteVerbose(isVerbose, I18n.T(
-                $"Brightness difference is below threshold ({currentBrightness}% -> {targetBrightness}%), unchanged.",
-                $"Parlaklık farkı eşik değerinden küçük (%{currentBrightness} -> %{targetBrightness}), değiştirilmedi."));
-            Log(config, $"[OK-NOCHANGE] Trigger={triggerReason} | EffectiveY={measurement.EffectiveY:F1} (~{measurement.EstimatedLux:F1} Lux) | Current={currentBrightness}% (Target={targetBrightness}%) | Elapsed={measurement.ElapsedMs}ms");
+                $"Brightness difference is below threshold ({currentBrightness}% -> {targetBrightness}%, threshold {effectiveThreshold}%), unchanged.",
+                $"Parlaklık farkı eşik değerinden küçük (%{currentBrightness} -> %{targetBrightness}, eşik %{effectiveThreshold}), değiştirilmedi."));
+            Log(config, $"[OK-NOCHANGE] Trigger={triggerReason} | {FormatMeasurementLogFields(measurement)} | Current={currentBrightness}% (Target={targetBrightness}%, Threshold={effectiveThreshold}%) | Elapsed={measurement.ElapsedMs}ms");
             return 0;
         }
 
@@ -227,7 +302,8 @@ internal static class Program
                 targetBrightness,
                 gotCurrent ? currentBrightness : null,
                 config.SmoothTransition,
-                out string? setErr))
+                out string? setErr,
+                config.TransitionMs))
         {
             string errMsg = $"[ERR] SetBrightness failed ({triggerReason}): {setErr} | Target={targetBrightness}%";
             WriteVerbose(isVerbose, errMsg);
@@ -235,12 +311,15 @@ internal static class Program
             return 3;
         }
 
-        RecordApplied(state, targetBrightness);
+        int appliedBrightness = BrightnessController.TryGetBrightness(out int readBack, out _)
+            ? readBack
+            : targetBrightness;
+        RecordApplied(state, appliedBrightness, measurement);
         string fromStr = gotCurrent ? $"{currentBrightness}%" : "?";
         WriteVerbose(isVerbose, I18n.T(
             $"Success: Screen brightness adjusted {fromStr} -> {targetBrightness}%.",
             $"Başarılı: Ekran parlaklığı {fromStr} -> %{targetBrightness} olarak ayarlandı."));
-        Log(config, $"[OK] Trigger={triggerReason} | Camera='{measurement.CameraName}' | EffectiveY={measurement.EffectiveY:F1} (~{measurement.EstimatedLux:F1} Lux) | Brightness: {fromStr} -> {targetBrightness}% | Elapsed={measurement.ElapsedMs}ms");
+        Log(config, $"[OK] Trigger={triggerReason} | Camera='{measurement.CameraName}' | {FormatMeasurementLogFields(measurement)} | Brightness: {fromStr} -> {targetBrightness}% | Elapsed={measurement.ElapsedMs}ms");
         return 0;
     }
 
@@ -253,6 +332,12 @@ internal static class Program
         if (IsSessionLocked())
         {
             Log(config, "[SKIP] Periodic: session locked");
+            return false;
+        }
+
+        if (CameraUsageDetector.IsCameraInUseByOtherApp(config))
+        {
+            Log(config, "[SKIP] Periodic: camera in use by another app");
             return false;
         }
 
@@ -281,8 +366,17 @@ internal static class Program
             BrightnessController.TryGetBrightness(out int cur, out _) &&
             Math.Abs(cur - state.LastAppliedBrightness) > ManualChangeTolerance)
         {
-            state.ManualOverrideUntilUnixMs = NowMs + config.ManualOverridePauseMinutes * 60_000L;
+            long nowMs = NowMs;
+            state.ManualOverrideUntilUnixMs = nowMs + config.ManualOverridePauseMinutes * 60_000L;
             state.LastAppliedBrightness = cur;
+            if (state.HasFreshLastMeasurement(nowMs))
+            {
+                state.PendingLearnBrightness = Math.Clamp(cur, 0, 100);
+                state.PendingLearnEffectiveY = state.LastMeasuredEffectiveY;
+                state.PendingLearnLux = state.LastMeasuredLux;
+                state.PendingLearnUnixMs = nowMs;
+                state.PendingLearnMeasuredUnixMs = state.LastMeasuredUnixMs;
+            }
             state.Save();
             Log(config, $"[SKIP] Periodic: manual change detected ({cur}%), pausing {config.ManualOverridePauseMinutes} min");
             return false;
@@ -313,19 +407,26 @@ internal static class Program
         return TimeSpan.FromMilliseconds(idleMs);
     }
 
-    private static void RecordApplied(RunState state, int brightness)
+    private static void RecordApplied(RunState state, int brightness, LightMeasurement? measurement = null)
     {
-        state.LastRunUnixMs = NowMs;
+        long nowMs = NowMs;
+        state.LastRunUnixMs = nowMs;
         state.LastAppliedBrightness = brightness;
+        if (measurement is not null)
+        {
+            state.LastMeasuredEffectiveY = measurement.EffectiveY;
+            state.LastMeasuredLux = measurement.EstimatedLux;
+            state.LastMeasuredUnixMs = nowMs;
+        }
         state.Save();
     }
 
     /// <summary>Called by the GUI after it applies an automatic adjustment.</summary>
-    internal static void RecordAppliedBrightness(int brightness)
+    internal static void RecordAppliedBrightness(int brightness, LightMeasurement? measurement = null)
     {
         var state = RunState.Load();
         state.ManualOverrideUntilUnixMs = 0;
-        RecordApplied(state, brightness);
+        RecordApplied(state, brightness, measurement);
     }
 
     private static int InstallTasks(AppConfig config)
@@ -356,6 +457,136 @@ internal static class Program
             }
         }
         return 0;
+    }
+
+    private static int RunCameraInUseCheck(AppConfig config)
+    {
+        var diag = CameraUsageDetector.InspectCameraUsage(config);
+        Console.WriteLine($"CameraInUse     : {diag.IsInUse}");
+        Console.WriteLine($"MonitorResult   : {diag.MonitorResult}{(string.IsNullOrWhiteSpace(diag.MonitorNote) ? "" : $" ({diag.MonitorNote})")}");
+        Console.WriteLine($"RegistryResult  : {diag.RegistryInUse}");
+        Console.WriteLine($"SelectedCamera  : {diag.SelectedCameraName ?? "(none)"}");
+        if (!string.IsNullOrWhiteSpace(diag.SelectedCameraSymbolicLink))
+        {
+            Console.WriteLine($"SymbolicLink    : {diag.SelectedCameraSymbolicLink}");
+        }
+
+        string perCallback = diag.Callbacks.Count == 0
+            ? "(none)"
+            : string.Join(", ", diag.Callbacks.Select(c =>
+                c.HResult < 0 ? $"#{c.CallbackIndex}:err(0x{c.HResult:X8})" : $"#{c.CallbackIndex}:{c.ReportCount}"));
+        Console.WriteLine($"Callbacks       : {diag.Callbacks.Count} [{perCallback}]");
+
+        if (diag.Reports.Count == 0)
+        {
+            Console.WriteLine("DeviceReports   : (none)");
+        }
+        else
+        {
+            Console.WriteLine($"DeviceReports   : {diag.Reports.Count}");
+            foreach (var r in diag.Reports)
+            {
+                string matchTag = r.MatchesSelectedCamera ? "selected" : "other-camera";
+                Console.WriteLine($"  - [cb#{r.CallbackIndex}] Name=\"{r.FriendlyName}\" Link=\"{r.SymbolicLink}\" [{matchTag}] Procs={r.Processes.Count}");
+                foreach (var p in r.Processes)
+                {
+                    Console.WriteLine($"      PID={p.ProcessId} Exe={p.ProcessName} Streaming={p.IsStreaming} Mode={p.StreamingMode}");
+                }
+            }
+        }
+
+        if (diag.StreamingProcesses.Count == 0)
+        {
+            Console.WriteLine("StreamingProcs  : (none)");
+        }
+        else
+        {
+            Console.WriteLine($"StreamingProcs  : {diag.StreamingProcesses.Count}");
+            foreach (var p in diag.StreamingProcesses)
+            {
+                string matchTag = p.MatchesSelectedCamera ? "selected" : "other-camera";
+                Console.WriteLine($"  - PID={p.ProcessId} Exe={p.ProcessName} Camera=\"{p.CameraFriendlyName}\" Link=\"{p.CameraSymbolicLink}\" [{matchTag}] Streaming=True Mode={p.StreamingMode}");
+            }
+        }
+
+        return 0;
+    }
+
+    private static int RunSelftestBounds()
+    {
+        var cfg = new AppConfig();
+        cfg.ApplyBrightnessBounds(0, 100);
+        int y0 = cfg.EvaluateDirectSensorY(0);
+        int y255 = cfg.EvaluateDirectSensorY(255);
+        int lux0 = cfg.EvaluateLux(0);
+        int lux80 = cfg.EvaluateLux(80);
+        bool boundsOk = y0 == 0 && y255 == 100 && lux0 == 0 && lux80 == 100;
+
+        // Live zig-zag case: (0,0)(24.8,50)(69.3,100)(88.2,100), learn (40,43) -> (24.8,50) removed
+        var monoSensorCfg = new AppConfig
+        {
+            Mode = CalibrationMode.DirectSensorY,
+            MinBrightness = 0,
+            MaxBrightness = 100,
+            SensorCurve =
+            [
+                new(0.0, 0),
+                new(24.8, 50),
+                new(69.3, 100),
+                new(88.2, 100)
+            ]
+        };
+        monoSensorCfg.LearnCalibrationPoint(40.0, 60.0, 43);
+        bool monoSensorOk = monoSensorCfg.SensorCurve.Count == 4 &&
+            Math.Abs(monoSensorCfg.SensorCurve[0].SensorY - 0.0) < 0.05 && monoSensorCfg.SensorCurve[0].Brightness == 0 &&
+            Math.Abs(monoSensorCfg.SensorCurve[1].SensorY - 40.0) < 0.05 && monoSensorCfg.SensorCurve[1].Brightness == 43 &&
+            Math.Abs(monoSensorCfg.SensorCurve[2].SensorY - 69.3) < 0.05 && monoSensorCfg.SensorCurve[2].Brightness == 100 &&
+            Math.Abs(monoSensorCfg.SensorCurve[3].SensorY - 88.2) < 0.05 && monoSensorCfg.SensorCurve[3].Brightness == 100;
+
+        // Same monotonic rule in LuxCurve mode + anchor clamping checks
+        var monoLuxCfg = new AppConfig
+        {
+            Mode = CalibrationMode.EstimatedLux,
+            MinBrightness = 0,
+            MaxBrightness = 100,
+            LuxBrightnessCurve =
+            [
+                new(0.0, 0),
+                new(24.8, 50),
+                new(69.3, 100),
+                new(88.2, 100)
+            ]
+        };
+        monoLuxCfg.LearnCalibrationPoint(0.0, 40.0, 43);
+        bool monoLuxOk = monoLuxCfg.LuxBrightnessCurve.Count == 4 &&
+            Math.Abs(monoLuxCfg.LuxBrightnessCurve[0].Lux - 0.0) < 0.05 && monoLuxCfg.LuxBrightnessCurve[0].Brightness == 0 &&
+            Math.Abs(monoLuxCfg.LuxBrightnessCurve[1].Lux - 40.0) < 0.05 && monoLuxCfg.LuxBrightnessCurve[1].Brightness == 43 &&
+            Math.Abs(monoLuxCfg.LuxBrightnessCurve[2].Lux - 69.3) < 0.05 && monoLuxCfg.LuxBrightnessCurve[2].Brightness == 100 &&
+            Math.Abs(monoLuxCfg.LuxBrightnessCurve[3].Lux - 88.2) < 0.05 && monoLuxCfg.LuxBrightnessCurve[3].Brightness == 100;
+
+        var anchorCfg = new AppConfig
+        {
+            Mode = CalibrationMode.DirectSensorY,
+            MinBrightness = 20,
+            MaxBrightness = 80,
+            SensorCurve = [new(0.0, 20), new(50.0, 80)]
+        };
+        anchorCfg.LearnCalibrationPoint(25.0, 20.0, 10);
+        bool firstAnchorOk = anchorCfg.SensorCurve.Count == 3 &&
+            anchorCfg.SensorCurve[0].Brightness == 10 &&
+            anchorCfg.SensorCurve[1].Brightness == 10 &&
+            anchorCfg.SensorCurve[2].Brightness == 80;
+        anchorCfg.LearnCalibrationPoint(35.0, 50.0, 90);
+        bool lastAnchorOk = anchorCfg.SensorCurve.Count == 4 &&
+            anchorCfg.SensorCurve[0].Brightness == 10 &&
+            anchorCfg.SensorCurve[2].Brightness == 90 &&
+            anchorCfg.SensorCurve[3].Brightness == 90;
+
+        bool ok = boundsOk && monoSensorOk && monoLuxOk && firstAnchorOk && lastAnchorOk;
+        Console.WriteLine(ok
+            ? $"OK (y0={y0}, y255={y255}, lux0={lux0}, lux80={lux80}, monoSensor={monoSensorCfg.SensorCurve.Count}, monoLux={monoLuxCfg.LuxBrightnessCurve.Count}, anchors=ok)"
+            : $"FAIL (bounds={boundsOk}, monoSensor={monoSensorOk}, monoLux={monoLuxOk}, firstAnchor={firstAnchorOk}, lastAnchor={lastAnchorOk})");
+        return ok ? 0 : 1;
     }
 
     private static void AttachParentConsoleIfNeeded()
@@ -406,7 +637,7 @@ internal static class Program
         }
     }
 
-    private static string LogPath => Path.Combine(AppConfig.AppDirectory, "last_runs.log");
+    private static string LogPath => AppConfig.LogPath;
 
     private static void WriteVerbose(bool enabled, string text)
     {
@@ -422,6 +653,24 @@ internal static class Program
     }
 
     internal static void WriteLogEntry(AppConfig config, string line) => Log(config, line);
+
+    private static string FormatBracketSteps(int steps, bool skipped)
+    {
+        string s = steps > 0 ? $"+{steps}" : steps.ToString();
+        return skipped ? $"{s} (bracket skipped)" : s;
+    }
+
+    internal static string FormatMeasurementLogFields(LightMeasurement m)
+    {
+        string expStr = m.UsedManualExposure
+            ? (m.ExposureValue?.ToString() ?? "?")
+            : $"AE({m.ExposureValue?.ToString() ?? "?"})";
+        string bracketStr = FormatBracketSteps(m.ExtendedExposureSteps, m.BracketSkipped);
+        string effStr = m.UnclampedEffectiveY > 255.05
+            ? $"{m.EffectiveY:F1}({m.UnclampedEffectiveY:F1})"
+            : $"{m.EffectiveY:F1}";
+        return $"Exp={expStr} | Bracket={bracketStr} | Clipped={m.ClippedFraction * 100.0:F1}% | RawY={m.RawUnnormalizedY:F1} | BaseY={m.BaseEffectiveY:F1} | EffectiveY={effStr} | Spread={m.FrameSpread * 100.0:F1}% (~{m.EstimatedLux:F1} Lux)";
+    }
 
     private static void Log(AppConfig config, string line)
     {

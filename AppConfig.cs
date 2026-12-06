@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -42,6 +43,8 @@ public sealed class AppConfig
 {
     // "auto" (detect OS display language), "en", or "tr"
     public string Language { get; set; } = "auto";
+    // "auto" (follow Windows app mode), "light", or "dark"
+    public string ThemePreference { get; set; } = "auto";
     public string CameraNameFilter { get; set; } = "";
     public CalibrationMode Mode { get; set; } = CalibrationMode.DirectSensorY;
 
@@ -52,6 +55,7 @@ public sealed class AppConfig
     public double StabilityThresholdY { get; set; } = 1.2;
     public bool UseFixedExposureIfSupported { get; set; } = true;
     public int FixedExposureLog2Sec { get; set; } = -5; // 2^-5 = 1/32 sec
+    public bool LowLightExtensionEnabled { get; set; } = false;
     public bool LockBacklightAndWhiteBalance { get; set; } = true;
     public int PeripheryWeightPercent { get; set; } = 75; // % weight on upper/outer room area vs center
 
@@ -62,8 +66,10 @@ public sealed class AppConfig
     // Brightness limits & behavior
     public int MinBrightness { get; set; } = 10;
     public int MaxBrightness { get; set; } = 100;
+    public int Sensitivity { get; set; } = 3; // 1..5 (Very low .. Very high)
     public int MinChangeThreshold { get; set; } = 2;
     public bool SmoothTransition { get; set; } = true;
+    public int TransitionMs { get; set; } = 1200; // 0 = instant
     public int WakeDelayMs { get; set; } = 1200;
     public int CooldownSeconds { get; set; } = 12;
     public bool EnableLogging { get; set; } = true;
@@ -72,6 +78,7 @@ public sealed class AppConfig
     // Periodic re-measurement (separate scheduled task, no background process)
     public bool PeriodicEnabled { get; set; } = false;
     public int PeriodicIntervalMinutes { get; set; } = 5;
+    public int PeriodicMinChangePercent { get; set; } = 5;
     public bool PeriodicPauseOnBattery { get; set; } = false;
     public int PeriodicSkipWhenIdleMinutes { get; set; } = 10; // 0 = never skip
     public bool RespectManualOverride { get; set; } = true;
@@ -89,13 +96,30 @@ public sealed class AppConfig
     ];
 
     // Lux -> Screen Brightness (%) table (used when Mode == EstimatedLux)
-    public List<LuxCurvePoint> LuxBrightnessCurve { get; set; } =
+    public List<LuxCurvePoint> LuxBrightnessCurve { get; set; } = CreateDefaultLuxCurve();
+
+    public static List<LuxCurvePoint> CreateDefaultLuxCurve() =>
     [
         new(0, 10),
         new(44, 70),
         new(50, 70),
         new(80, 100)
     ];
+
+    private static readonly double[] SensitivityFactors = [0.65, 0.8, 1.0, 1.25, 1.5];
+
+    public double GetSensitivityFactor() => SensitivityFactors[Math.Clamp(Sensitivity, 1, 5) - 1];
+
+    /// <summary>Restores default curves, Min/Max bounds, Sensitivity, and TransitionMs while preserving language, theme, and schedule.</summary>
+    public void RestoreDefaultBrightnessSettings()
+    {
+        SensorCurve = CreateDefaultSensorCurve();
+        LuxBrightnessCurve = CreateDefaultLuxCurve();
+        MinBrightness = 10;
+        MaxBrightness = 100;
+        Sensitivity = 3;
+        TransitionMs = 1200;
+    }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -109,31 +133,122 @@ public sealed class AppConfig
     public static string AppDirectory =>
         Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
 
-    public static string ConfigPath => Path.Combine(AppDirectory, "config.json");
+    private static readonly string _dataDirectory = ResolveDataDirectory();
+    public static string DataDirectory => _dataDirectory;
 
-    public static AppConfig LoadOrCreate()
+    public static string ConfigPath => Path.Combine(DataDirectory, "config.json");
+    public static string LogPath => Path.Combine(DataDirectory, "last_runs.log");
+
+    private static string ResolveDataDirectory()
     {
         try
         {
-            if (File.Exists(ConfigPath))
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrWhiteSpace(localAppData))
             {
-                string json = File.ReadAllText(ConfigPath);
-                var loaded = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
-                if (loaded is not null)
+                string dir = Path.Combine(localAppData, "AutoCamBrightness");
+                Directory.CreateDirectory(dir);
+                return dir;
+            }
+        }
+        catch
+        {
+            // Fall back to AppDirectory if data directory cannot be created
+        }
+
+        return AppDirectory;
+    }
+
+    private static void TryMigrateLegacyData()
+    {
+        if (string.Equals(DataDirectory, AppDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        try
+        {
+            string legacyConfig = Path.Combine(AppDirectory, "config.json");
+            if (!File.Exists(ConfigPath) && File.Exists(legacyConfig))
+            {
+                File.Copy(legacyConfig, ConfigPath, overwrite: false);
+
+                string legacyState = Path.Combine(AppDirectory, "state.json");
+                string targetState = Path.Combine(DataDirectory, "state.json");
+                if (File.Exists(legacyState) && !File.Exists(targetState))
                 {
-                    loaded.Validate();
-                    return loaded;
+                    File.Copy(legacyState, targetState, overwrite: false);
                 }
             }
         }
         catch
         {
-            // Fall back to defaults if config is malformed
+            // Ignore migration errors so startup never crashes
+        }
+    }
+
+    public static AppConfig LoadOrCreate()
+    {
+        TryMigrateLegacyData();
+
+        if (File.Exists(ConfigPath))
+        {
+            bool isCorrupt = false;
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    string json = File.ReadAllText(ConfigPath);
+                    var loaded = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
+                    if (loaded is not null)
+                    {
+                        loaded.Validate();
+                        return loaded;
+                    }
+                    isCorrupt = true;
+                    break;
+                }
+                catch (JsonException)
+                {
+                    isCorrupt = true;
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt < 3)
+                    {
+                        Thread.Sleep(100);
+                        continue;
+                    }
+                    var fallback = new AppConfig();
+                    fallback.Validate();
+                    return fallback;
+                }
+            }
+
+            if (isCorrupt)
+            {
+                try
+                {
+                    File.Copy(ConfigPath, ConfigPath + ".bak", overwrite: true);
+                }
+                catch
+                {
+                    // Ignore backup errors if folder is not writable
+                }
+            }
         }
 
         var def = new AppConfig();
         def.Validate();
-        def.Save();
+        try
+        {
+            def.Save();
+        }
+        catch
+        {
+            // Ignore write errors so an unwritable folder never crashes startup
+        }
         return def;
     }
 
@@ -141,7 +256,7 @@ public sealed class AppConfig
     {
         Validate();
         string json = JsonSerializer.Serialize(this, JsonOptions);
-        File.WriteAllText(ConfigPath, json);
+        AtomicFile.WriteAllText(ConfigPath, json, AtomicFile.Utf8NoBom);
     }
 
     public void Validate()
@@ -153,6 +268,12 @@ public sealed class AppConfig
         }
         I18n.ApplyLanguageSetting(Language);
 
+        ThemePreference = (ThemePreference ?? "auto").Trim().ToLowerInvariant();
+        if (ThemePreference is not ("auto" or "light" or "dark"))
+        {
+            ThemePreference = "auto";
+        }
+
         WarmupFrames = Math.Clamp(WarmupFrames, 2, 40);
         SampleFrames = Math.Clamp(SampleFrames, 1, 25);
         StabilityThresholdY = Math.Clamp(StabilityThresholdY, 0.2, 10.0);
@@ -161,10 +282,13 @@ public sealed class AppConfig
 
         MinBrightness = Math.Clamp(MinBrightness, 0, 100);
         MaxBrightness = Math.Clamp(MaxBrightness, MinBrightness, 100);
+        Sensitivity = Math.Clamp(Sensitivity, 1, 5);
         MinChangeThreshold = Math.Clamp(MinChangeThreshold, 0, 25);
+        TransitionMs = Math.Clamp(TransitionMs, 0, 5000);
         WakeDelayMs = Math.Clamp(WakeDelayMs, 0, 15000);
         CooldownSeconds = Math.Clamp(CooldownSeconds, 0, 300);
         PeriodicIntervalMinutes = Math.Clamp(PeriodicIntervalMinutes, 1, 240);
+        PeriodicMinChangePercent = Math.Clamp(PeriodicMinChangePercent, 1, 30);
         PeriodicSkipWhenIdleMinutes = Math.Clamp(PeriodicSkipWhenIdleMinutes, 0, 240);
         ManualOverridePauseMinutes = Math.Clamp(ManualOverridePauseMinutes, 1, 600);
         LuxCalibrationScaleK = Math.Clamp(LuxCalibrationScaleK, 1.0, 100.0);
@@ -174,9 +298,9 @@ public sealed class AppConfig
         {
             SensorCurve =
             [
-                new(0.0, MinBrightness, "0 Lux (Karanlık)"),
-                new(46.5, 70, "44 Lux (Normal Oda)"),
-                new(64.0, MaxBrightness, "Aydınlık")
+                new(0.0, MinBrightness, I18n.T("0 Lux (Dark)", "0 Lux (Karanlık)")),
+                new(46.5, 70, I18n.T("44 Lux (Normal Indoor)", "44 Lux (Normal Oda)")),
+                new(64.0, MaxBrightness, I18n.T("80+ Lux (Bright)", "80+ Lux (Aydınlık)"))
             ];
         }
         else
@@ -188,6 +312,10 @@ public sealed class AppConfig
                 p.Note ??= "";
             }
             SensorCurve = SensorCurve.OrderBy(p => p.SensorY).ToList();
+            if (!SensorCurve.Any(p => p.SensorY <= 0.001))
+            {
+                SensorCurve.Insert(0, new SensorCalibrationPoint(0.0, MinBrightness, I18n.T("0 Lux (Dark)", "0 Lux (Karanlık)")));
+            }
         }
 
         if (LuxBrightnessCurve is null || LuxBrightnessCurve.Count == 0)
@@ -208,7 +336,193 @@ public sealed class AppConfig
                 p.Brightness = Math.Clamp(p.Brightness, 0, 100);
             }
             LuxBrightnessCurve = LuxBrightnessCurve.OrderBy(p => p.Lux).ToList();
+            if (!LuxBrightnessCurve.Any(p => p.Lux <= 0.001))
+            {
+                LuxBrightnessCurve.Insert(0, new LuxCurvePoint(0.0, MinBrightness));
+            }
         }
+    }
+
+    /// <summary>
+    /// Adds or updates a calibration point for the active mode, enforces monotonic non-decreasing brightness
+    /// relative to the learned point, and aligns Min/Max brightness bounds.
+    /// </summary>
+    public void LearnCalibrationPoint(double effectiveY, double estimatedLux, int brightness, string? note = null)
+    {
+        int br = Math.Clamp(brightness, 0, 100);
+        string resolvedNote = note ?? $"~{estimatedLux:0} Lux";
+
+        if (Mode == CalibrationMode.DirectSensorY)
+        {
+            double val = Math.Round(Math.Clamp(effectiveY, 0.0, 255.0), 1);
+            var existing = SensorCurve.FirstOrDefault(p => Math.Abs(p.SensorY - val) <= 1.2);
+            SensorCalibrationPoint learned;
+            if (existing is not null)
+            {
+                existing.SensorY = val;
+                existing.Brightness = br;
+                existing.Note = resolvedNote;
+                learned = existing;
+            }
+            else
+            {
+                learned = new SensorCalibrationPoint(val, br, resolvedNote);
+                SensorCurve.Add(learned);
+            }
+
+            SensorCurve = EnforceMonotonicAfterLearn(
+                SensorCurve,
+                learned,
+                val,
+                br,
+                static p => p.SensorY,
+                static p => p.Brightness,
+                static (p, b) => p.Brightness = b);
+
+            ApplyBrightnessBounds(Math.Min(MinBrightness, br), Math.Max(MaxBrightness, br));
+            learned.Brightness = br;
+        }
+        else
+        {
+            double val = Math.Round(Math.Max(0.0, estimatedLux), 1);
+            var existing = LuxBrightnessCurve.FirstOrDefault(p => Math.Abs(p.Lux - val) <= 1.5);
+            LuxCurvePoint learned;
+            if (existing is not null)
+            {
+                existing.Lux = val;
+                existing.Brightness = br;
+                learned = existing;
+            }
+            else
+            {
+                learned = new LuxCurvePoint(val, br);
+                LuxBrightnessCurve.Add(learned);
+            }
+
+            LuxBrightnessCurve = EnforceMonotonicAfterLearn(
+                LuxBrightnessCurve,
+                learned,
+                val,
+                br,
+                static p => p.Lux,
+                static p => p.Brightness,
+                static (p, b) => p.Brightness = b);
+
+            ApplyBrightnessBounds(Math.Min(MinBrightness, br), Math.Max(MaxBrightness, br));
+            learned.Brightness = br;
+        }
+    }
+
+    private static List<T> EnforceMonotonicAfterLearn<T>(
+        List<T> points,
+        T learned,
+        double learnedX,
+        int learnedBr,
+        Func<T, double> getX,
+        Func<T, int> getBrightness,
+        Action<T, int> setBrightness) where T : class
+    {
+        var sorted = points.OrderBy(getX).ToList();
+        if (sorted.Count == 0) return sorted;
+
+        int firstAnchorIdx = getX(sorted[0]) <= 0.001 ? 0 : -1;
+        int lastAnchorIdx = sorted.Count - 1;
+
+        var result = new List<T>(sorted.Count);
+        for (int i = 0; i < sorted.Count; i++)
+        {
+            var pt = sorted[i];
+            if (ReferenceEquals(pt, learned))
+            {
+                result.Add(pt);
+                continue;
+            }
+
+            if (i == firstAnchorIdx)
+            {
+                setBrightness(pt, Math.Min(getBrightness(pt), learnedBr));
+                result.Add(pt);
+                continue;
+            }
+
+            if (i == lastAnchorIdx)
+            {
+                setBrightness(pt, Math.Max(getBrightness(pt), learnedBr));
+                result.Add(pt);
+                continue;
+            }
+
+            double px = getX(pt);
+            int pb = getBrightness(pt);
+            if ((px < learnedX && pb > learnedBr) || (px > learnedX && pb < learnedBr))
+            {
+                continue;
+            }
+
+            result.Add(pt);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Updates MinBrightness/MaxBrightness and aligns both calibration curves to those bounds.
+    /// </summary>
+    public void ApplyBrightnessBounds(int min, int max)
+    {
+        min = Math.Clamp(min, 0, 100);
+        max = Math.Clamp(max, min, 100);
+        MinBrightness = min;
+        MaxBrightness = max;
+
+        SensorCurve ??= [];
+        if (!SensorCurve.Any(p => p.SensorY <= 0.001))
+        {
+            SensorCurve.Insert(0, new SensorCalibrationPoint(0.0, min, I18n.T("0 Lux (Dark)", "0 Lux (Karanlık)")));
+        }
+        SensorCurve = ApplyCurveBounds(
+            SensorCurve,
+            static p => p.SensorY,
+            static p => p.Brightness,
+            static (p, b) => p.Brightness = b,
+            min,
+            max);
+
+        LuxBrightnessCurve ??= [];
+        if (!LuxBrightnessCurve.Any(p => p.Lux <= 0.001))
+        {
+            LuxBrightnessCurve.Insert(0, new LuxCurvePoint(0.0, min));
+        }
+        LuxBrightnessCurve = ApplyCurveBounds(
+            LuxBrightnessCurve,
+            static p => p.Lux,
+            static p => p.Brightness,
+            static (p, b) => p.Brightness = b,
+            min,
+            max);
+    }
+
+    private static List<T> ApplyCurveBounds<T>(
+        List<T> points,
+        Func<T, double> getX,
+        Func<T, int> getBrightness,
+        Action<T, int> setBrightness,
+        int min,
+        int max)
+    {
+        var sorted = points.OrderBy(getX).ToList();
+        if (sorted.Count == 0) return sorted;
+
+        setBrightness(sorted[0], min);
+        for (int i = 1; i < sorted.Count - 1; i++)
+        {
+            setBrightness(sorted[i], Math.Clamp(getBrightness(sorted[i]), min, max));
+        }
+        if (sorted.Count > 1)
+        {
+            setBrightness(sorted[^1], max);
+        }
+        return sorted;
     }
 
     public int EvaluateTargetBrightness(LightMeasurement measurement)
@@ -222,7 +536,7 @@ public sealed class AppConfig
 
     public int EvaluateDirectSensorY(double sensorY)
     {
-        double y = Math.Clamp(sensorY, 0.0, 255.0);
+        double y = Math.Clamp(sensorY * GetSensitivityFactor(), 0.0, 255.0);
         var pts = SensorCurve;
         if (pts.Count == 0) return Math.Clamp(50, MinBrightness, MaxBrightness);
 
@@ -257,7 +571,7 @@ public sealed class AppConfig
 
     public int EvaluateLux(double estimatedLux)
     {
-        double lx = Math.Max(0.0, estimatedLux);
+        double lx = Math.Max(0.0, estimatedLux * GetSensitivityFactor());
         var pts = LuxBrightnessCurve;
         if (pts.Count == 0) return Math.Clamp(50, MinBrightness, MaxBrightness);
 
@@ -288,6 +602,21 @@ public sealed class AppConfig
         }
 
         return Math.Clamp((int)Math.Round(raw), MinBrightness, MaxBrightness);
+    }
+
+    public double EstimateLuxFromSensorY(double sensorY) =>
+        EstimateLuxFromSensorY(sensorY, LuxCalibrationScaleK, LuxCalibrationGamma);
+
+    public static double EstimateLuxFromSensorY(double sensorY, double scaleK, double gamma)
+    {
+        if (sensorY <= 0.5)
+        {
+            return 0.0;
+        }
+
+        // Inverse of calibrated CMOS response: EffectiveY = scaleK * (Lux ^ gamma)
+        double estLux = Math.Pow(sensorY / scaleK, 1.0 / gamma);
+        return Math.Clamp(estLux, 0.0, 10000.0);
     }
 
     public static void RecalculateLuxCurveFit(

@@ -15,18 +15,49 @@ public sealed record LightMeasurement(
     double TemporalNoise,
     double DarkPixelRatio,
     double EstimatedLux,
-    long ElapsedMs
+    long ElapsedMs,
+    int ExtendedExposureSteps = 0,
+    double ClippedFraction = 0.0,
+    double FrameSpread = 0.0,
+    double RawUnnormalizedY = 0.0,
+    double UnclampedEffectiveY = 0.0,
+    double BaseEffectiveY = 0.0,
+    bool BracketSkipped = false
 );
 
 public static unsafe class WebcamLightSensor
 {
+    private const double TrimmedMeanDropTopFraction = 0.03;
+    // Measured on ASUS ROG Strix G16 ("USB2.0 HD UVC WebCam", 320x240, base -5):
+    // +1 exposure step scales Y by ~1.9 in mid-range (Y 35..90); above ~130 the curve compresses
+    // (-5->-4: ~1.7, -4->-3: ~1.5) due to sensor/tone saturation; near black (-7->-6) ratio is ~2.5.
+    private const double ExposureStepRatio = 1.9;
+    private const double SettleMaxRelativeDiff = 0.04;
+    private const double SettleMinDenominatorY = 2.5;
+    private const double SpreadExtraTriggerFraction = 0.15;
+    private const int MaxSpreadExtraFrames = 3;
+    private const int BaseMaxSettleDiscardFrames = 16;
+    private const int BracketWarmupFrames = 4;
+    private const int BracketMaxSettleDiscardFrames = 8;
+    private const int BracketMinSampleFrames = 2;
+    private const int BracketMaxSampleFrames = 4;
+    private const double HighlightClippedThreshold = 0.02;
+    private const int HighlightMaxBracketSteps = 2;
+    private const double LowLightThresholdY = 12.0;
+    private const int LowLightExposureBoostSteps = 2;
+    private const int LowLightMaxExposureLog2 = -3;
+    private const long NormalReadLoopDeadlineMs = 6000;
+    private const long MinBracketRemainingBudgetMs = 350;
+
+    public static string? LastRowOrderNote { get; private set; }
+
     private const uint MF_VERSION = 0x00020070;
     private const uint MFSTARTUP_LITE = 1;
     private const uint MF_SOURCE_READER_FIRST_VIDEO_STREAM = 0xFFFFFFFC;
     private const uint MF_SOURCE_READER_MEDIASOURCE = 0xFFFFFFFF;
 
     private const int CameraControl_Exposure = 4;
-    private const int VideoProcAmp_WhiteBalance = 4;
+    private const int VideoProcAmp_WhiteBalance = 7;
     private const int VideoProcAmp_BacklightCompensation = 8;
     private const int VideoProcAmp_Gain = 9;
     private const int Flags_Auto = 0x0001;
@@ -35,11 +66,13 @@ public static unsafe class WebcamLightSensor
     private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE = new("c60ac5fe-252a-478f-a0ef-bc8fa5f7cad3");
     private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID = new("8ac3587a-4ae7-42d8-99e0-0a6013eef90f");
     private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME = new("60d0e559-52f8-4fa2-bbce-acdb34a8ec01");
+    private static readonly Guid MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK = new("58f0aad8-22bf-4f8a-bb3d-d2c4978c6e2f");
     private static readonly Guid MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = new("fb394f3d-ccf1-42ee-bbb3-f9b845d5681d");
 
     private static readonly Guid MF_MT_MAJOR_TYPE = new("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
     private static readonly Guid MF_MT_SUBTYPE = new("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
     private static readonly Guid MF_MT_FRAME_SIZE = new("1652c33d-d6b2-4012-b834-72030849a37d");
+    private static readonly Guid MF_MT_DEFAULT_STRIDE = new("644b4e48-1e02-4516-b0eb-c01ca9d49ac6");
 
     private static readonly Guid MFMediaType_Video = new("73646976-0000-0010-8000-00AA00389B71");
     private static readonly Guid MFVideoFormat_RGB32 = new("00000016-0000-0010-8000-00AA00389B71");
@@ -69,12 +102,67 @@ public static unsafe class WebcamLightSensor
     [DllImport("mfreadwrite.dll", ExactSpelling = true)]
     private static extern int MFCreateSourceReaderFromMediaSource(IntPtr pMediaSource, IntPtr pAttributes, out IntPtr ppSourceReader);
 
+    internal readonly record struct CameraDeviceInfo(string FriendlyName, string? SymbolicLink);
+
+    internal static string GetCameraBusyMessage() => I18n.T(
+        "Camera is in use by another app, measurement skipped.",
+        "Kamera başka bir uygulamada kullanılıyor, ölçüm atlandı.");
+
+    /// <summary>
+    /// Returns true for Media Foundation / Win32 HRESULTs confirmed in Windows SDK 10.0.26100.0
+    /// (mferror.h / winerror.h) to indicate the capture device is busy or locked by another app.
+    /// </summary>
+    internal static bool IsCameraBusyHResult(int hr) => unchecked((uint)hr) switch
+    {
+        0xC00D3704 => true, // MF_E_HW_MFT_FAILED_START_STREAMING (mferror.h)
+        0xC00D3EA3 => true, // MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED (mferror.h)
+        0xC00D4E24 => true, // MF_E_VIDEO_DEVICE_LOCKED (mferror.h)
+        0x80070020 => true, // HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) (winerror.h)
+        0x800700AA => true, // HRESULT_FROM_WIN32(ERROR_BUSY) (winerror.h)
+        0x80070964 => true, // HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE) (winerror.h)
+        _ => false
+    };
+
     public static List<string> ListCameraNames()
     {
         var names = new List<string>();
-        if (MFStartup(MF_VERSION, MFSTARTUP_LITE) < 0)
+        if (!TryGetVideoCameras(null, out var cameras, out _))
         {
             return names;
+        }
+
+        foreach (var cam in cameras)
+        {
+            if (!string.IsNullOrWhiteSpace(cam.FriendlyName) && !names.Contains(cam.FriendlyName, StringComparer.OrdinalIgnoreCase))
+            {
+                names.Add(cam.FriendlyName);
+            }
+        }
+        return names;
+    }
+
+    /// <summary>
+    /// Enumerates video capture cameras and resolves which one matches the current config selection.
+    /// Never throws; returns false if enumeration fails or no cameras are found.
+    /// </summary>
+    internal static bool TryGetVideoCameras(
+        AppConfig? config,
+        out List<CameraDeviceInfo> allCameras,
+        out CameraDeviceInfo? selectedCamera)
+    {
+        allCameras = [];
+        selectedCamera = null;
+
+        try
+        {
+            if (MFStartup(MF_VERSION, MFSTARTUP_LITE) < 0)
+            {
+                return false;
+            }
+        }
+        catch
+        {
+            return false;
         }
 
         IntPtr pEnumAttr = IntPtr.Zero;
@@ -86,18 +174,28 @@ public static unsafe class WebcamLightSensor
             if (MFCreateAttributes(out pEnumAttr, 1) >= 0 &&
                 AttrSetGUID(pEnumAttr, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID) >= 0 &&
                 MFEnumDeviceSources(pEnumAttr, out ppDevices, out count) >= 0 &&
-                ppDevices != IntPtr.Zero)
+                ppDevices != IntPtr.Zero &&
+                count > 0)
             {
                 var devices = (IntPtr*)ppDevices;
                 for (int i = 0; i < (int)count; i++)
                 {
-                    string? name = GetFriendlyName(devices[i]);
-                    if (!string.IsNullOrWhiteSpace(name) && !names.Contains(name, StringComparer.OrdinalIgnoreCase))
-                    {
-                        names.Add(name);
-                    }
+                    string name = GetFriendlyName(devices[i]) ?? $"Camera #{i}";
+                    string? symLink = GetSymbolicLink(devices[i]);
+                    allCameras.Add(new CameraDeviceInfo(name, symLink));
                 }
+
+                int idx = SelectCameraIndex(devices, count, config?.CameraNameFilter, out _);
+                if (idx >= 0 && idx < allCameras.Count)
+                {
+                    selectedCamera = allCameras[idx];
+                }
+                return allCameras.Count > 0;
             }
+        }
+        catch
+        {
+            // Never throw from camera enumeration helper
         }
         finally
         {
@@ -115,19 +213,60 @@ public static unsafe class WebcamLightSensor
             MFShutdown();
         }
 
-        return names;
+        return false;
     }
 
     public static bool TryMeasure(AppConfig config, out LightMeasurement? measurement, out string? error)
+        => TryMeasureInternal(config, explicitDumpPath: null, out measurement, out error, out _);
+
+    public static bool TryMeasure(AppConfig config, out LightMeasurement? measurement, out string? error, out bool cameraBusy)
+        => TryMeasureInternal(config, explicitDumpPath: null, out measurement, out error, out cameraBusy);
+
+    public static bool DumpFrame(AppConfig config, string outputPath)
+        => DumpFrame(config, outputPath, out _);
+
+    public static bool DumpFrame(AppConfig config, string outputPath, out string? error)
+    {
+        if (string.IsNullOrWhiteSpace(outputPath))
+        {
+            error = I18n.T("Output path is required for frame dump.", "Kare dökümü için çıktı yolu gereklidir.");
+            return false;
+        }
+
+        return TryMeasureInternal(config, outputPath, out _, out error, out _);
+    }
+
+    private static bool TryMeasureInternal(
+        AppConfig config,
+        string? explicitDumpPath,
+        out LightMeasurement? measurement,
+        out string? error,
+        out bool cameraBusy)
     {
         measurement = null;
         error = null;
+        cameraBusy = false;
+
+        using var cameraLock = CameraLock.TryAcquire(8000);
+        if (cameraLock is null)
+        {
+            cameraBusy = true;
+            error = I18n.T(
+                "Camera is busy with another AutoCamBrightness measurement.",
+                "Kamera başka bir AutoCamBrightness ölçümüyle meşgul.");
+            return false;
+        }
 
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            if (TryMeasureOnce(config, out measurement, out error))
+            if (TryMeasureOnce(config, explicitDumpPath, out measurement, out error, out cameraBusy))
             {
                 return true;
+            }
+
+            if (cameraBusy)
+            {
+                return false;
             }
 
             if (attempt < 2)
@@ -139,10 +278,16 @@ public static unsafe class WebcamLightSensor
         return false;
     }
 
-    private static bool TryMeasureOnce(AppConfig config, out LightMeasurement? measurement, out string? error)
+    private static bool TryMeasureOnce(
+        AppConfig config,
+        string? explicitDumpPath,
+        out LightMeasurement? measurement,
+        out string? error,
+        out bool cameraBusy)
     {
         measurement = null;
         error = null;
+        cameraBusy = false;
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         int hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
@@ -171,6 +316,44 @@ public static unsafe class WebcamLightSensor
         int origWbVal = 0, origWbFlags = Flags_Auto;
         int selectedIndex = -1;
 
+        System.Threading.Timer? watchdog = null;
+        int sourceShutdown = 0;
+        var ctrlStateLock = new object();
+
+        void RestoreCameraControls()
+        {
+            lock (ctrlStateLock)
+            {
+                // Always restore auto exposure, gain, backlight & white balance before releasing camera
+                if (changedWhiteBalance && pProcAmp != IntPtr.Zero)
+                {
+                    int restoreFlags = (origWbFlags & Flags_Auto) != 0 ? Flags_Auto : origWbFlags;
+                    ControlSet(pProcAmp, VideoProcAmp_WhiteBalance, origWbVal, restoreFlags);
+                    changedWhiteBalance = false;
+                }
+
+                if (changedBacklight && pProcAmp != IntPtr.Zero)
+                {
+                    ControlSet(pProcAmp, VideoProcAmp_BacklightCompensation, origBacklightVal, origBacklightFlags);
+                    changedBacklight = false;
+                }
+
+                if (changedGain && pProcAmp != IntPtr.Zero)
+                {
+                    int restoreFlags = (origGainFlags & Flags_Auto) != 0 ? Flags_Auto : origGainFlags;
+                    ControlSet(pProcAmp, VideoProcAmp_Gain, origGainVal, restoreFlags);
+                    changedGain = false;
+                }
+
+                if (changedExposure && pCamControl != IntPtr.Zero)
+                {
+                    int restoreFlags = (origExpFlags & Flags_Auto) != 0 ? Flags_Auto : origExpFlags;
+                    ControlSet(pCamControl, CameraControl_Exposure, origExpVal, restoreFlags);
+                    changedExposure = false;
+                }
+            }
+        }
+
         try
         {
             hr = MFCreateAttributes(out pEnumAttr, 1);
@@ -194,36 +377,8 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
-            string selectedName = "Integrated Webcam";
             var devices = (IntPtr*)ppDevices;
-
-            for (int pass = 0; pass < 2 && selectedIndex < 0; pass++)
-            {
-                for (int i = 0; i < (int)deviceCount; i++)
-                {
-                    string name = GetFriendlyName(devices[i]) ?? $"Camera #{i}";
-
-                    if (!string.IsNullOrWhiteSpace(config.CameraNameFilter))
-                    {
-                        if (name.Contains(config.CameraNameFilter, StringComparison.OrdinalIgnoreCase))
-                        {
-                            selectedIndex = i;
-                            selectedName = name;
-                            break;
-                        }
-                        continue;
-                    }
-
-                    if (pass == 0 && IsLikelyIrOrVirtualCamera(name))
-                    {
-                        continue;
-                    }
-
-                    selectedIndex = i;
-                    selectedName = name;
-                    break;
-                }
-            }
+            selectedIndex = SelectCameraIndex(devices, deviceCount, config.CameraNameFilter, out string selectedName);
 
             if (selectedIndex < 0)
             {
@@ -236,7 +391,12 @@ public static unsafe class WebcamLightSensor
             hr = ActivateMediaSource(devices[selectedIndex], out pMediaSource);
             if (hr < 0 || pMediaSource == IntPtr.Zero)
             {
-                if (hr == unchecked((int)0x80070005))
+                if (IsCameraBusyHResult(hr))
+                {
+                    cameraBusy = true;
+                    error = $"{GetCameraBusyMessage()} (0x{hr:X8})";
+                }
+                else if (hr == unchecked((int)0x80070005))
                 {
                     error = I18n.T(
                         "Camera access denied (0x80070005). Please enable 'Let desktop apps access your camera' in Windows Settings > Privacy & security > Camera.",
@@ -251,6 +411,31 @@ public static unsafe class WebcamLightSensor
                 return false;
             }
 
+            IntPtr mediaSourceForWatchdog = pMediaSource;
+            watchdog = new System.Threading.Timer(_ =>
+            {
+                try
+                {
+                    RestoreCameraControls();
+                }
+                catch
+                {
+                    // Never throw from watchdog callback
+                }
+
+                try
+                {
+                    if (Interlocked.Exchange(ref sourceShutdown, 1) == 0 && mediaSourceForWatchdog != IntPtr.Zero)
+                    {
+                        MediaSourceShutdown(mediaSourceForWatchdog);
+                    }
+                }
+                catch
+                {
+                    // Ignore shutdown failures in watchdog
+                }
+            }, null, 10_000, Timeout.Infinite);
+
             hr = MFCreateAttributes(out pReaderAttr, 1);
             if (hr >= 0)
             {
@@ -260,194 +445,186 @@ public static unsafe class WebcamLightSensor
             hr = MFCreateSourceReaderFromMediaSource(pMediaSource, pReaderAttr, out pSourceReader);
             if (hr < 0 || pSourceReader == IntPtr.Zero)
             {
-                error = I18n.T($"Failed to create IMFSourceReader (0x{hr:X8}).", $"IMFSourceReader oluşturulamadı (0x{hr:X8}).");
+                if (IsCameraBusyHResult(hr))
+                {
+                    cameraBusy = true;
+                    error = $"{GetCameraBusyMessage()} (0x{hr:X8})";
+                }
+                else
+                {
+                    error = I18n.T($"Failed to create IMFSourceReader (0x{hr:X8}).", $"IMFSourceReader oluşturulamadı (0x{hr:X8}).");
+                }
                 return false;
             }
 
-            ConfigureOptimalVideoFormat(pSourceReader, out int width, out int height, out Guid activeSubtype);
+            ConfigureOptimalVideoFormat(
+                pSourceReader,
+                out int width,
+                out int height,
+                out Guid activeSubtype,
+                out int negotiatedStride,
+                out bool bottomUp,
+                out string rowOrderNote,
+                out int formatBusyHr);
+            LastRowOrderNote = rowOrderNote;
+            System.Diagnostics.Trace.WriteLine($"[AutoCamBrightness] RowOrder: {rowOrderNote}");
             if (width <= 0 || height <= 0)
             {
-                error = I18n.T("Could not read webcam video resolution.", "Kamera görüntü çözünürlüğü okunamadı.");
+                if (formatBusyHr < 0)
+                {
+                    cameraBusy = true;
+                    error = $"{GetCameraBusyMessage()} (0x{formatBusyHr:X8})";
+                }
+                else
+                {
+                    error = I18n.T("Could not read webcam video resolution.", "Kamera görüntü çözünürlüğü okunamadı.");
+                }
                 return false;
             }
 
             // Query camera hardware exposure & gain controls
             bool usedManualExposure = false;
             int? reportedExposure = null;
+            bool hasExpRange = false;
+            int expMin = 0;
+            int expMax = 0;
 
-            if (ReaderGetService(pSourceReader, IID_IAMCameraControl, out pCamControl) >= 0 && pCamControl != IntPtr.Zero)
+            if (ReaderGetService(pSourceReader, IID_IAMCameraControl, out IntPtr camCtrl) >= 0 && camCtrl != IntPtr.Zero)
             {
-                if (ControlGet(pCamControl, CameraControl_Exposure, out origExpVal, out origExpFlags) >= 0)
+                lock (ctrlStateLock)
                 {
-                    reportedExposure = origExpVal;
+                    pCamControl = camCtrl;
                 }
 
-                if (config.UseFixedExposureIfSupported &&
-                    ControlGetRange(pCamControl, CameraControl_Exposure, out int expMin, out int expMax, out _, out _, out int expCaps) >= 0 &&
-                    (expCaps & Flags_Manual) != 0)
+                if (ControlGet(camCtrl, CameraControl_Exposure, out int expVal, out int expFlags) >= 0)
                 {
-                    int targetExp = Math.Clamp(config.FixedExposureLog2Sec, expMin, expMax);
-                    if (ControlSet(pCamControl, CameraControl_Exposure, targetExp, Flags_Manual) >= 0)
+                    lock (ctrlStateLock)
                     {
-                        changedExposure = true;
-                        usedManualExposure = true;
-                        reportedExposure = targetExp;
+                        origExpVal = expVal;
+                        origExpFlags = expFlags;
+                    }
+                    reportedExposure = expVal;
+                }
+
+                if (Volatile.Read(ref sourceShutdown) == 0 &&
+                    ControlGetRange(camCtrl, CameraControl_Exposure, out expMin, out expMax, out _, out _, out int expCaps) >= 0)
+                {
+                    hasExpRange = true;
+                    if (config.UseFixedExposureIfSupported && (expCaps & Flags_Manual) != 0)
+                    {
+                        int targetExp = Math.Clamp(config.FixedExposureLog2Sec, expMin, expMax);
+                        if (Volatile.Read(ref sourceShutdown) == 0 &&
+                            ControlSet(camCtrl, CameraControl_Exposure, targetExp, Flags_Manual) >= 0)
+                        {
+                            lock (ctrlStateLock)
+                            {
+                                changedExposure = true;
+                            }
+                            usedManualExposure = true;
+                            reportedExposure = targetExp;
+                        }
                     }
                 }
             }
 
-            if (ReaderGetService(pSourceReader, IID_IAMVideoProcAmp, out pProcAmp) >= 0 &&
-                pProcAmp != IntPtr.Zero)
+            if (ReaderGetService(pSourceReader, IID_IAMVideoProcAmp, out IntPtr procAmp) >= 0 &&
+                procAmp != IntPtr.Zero)
             {
-                if (usedManualExposure &&
-                    ControlGet(pProcAmp, VideoProcAmp_Gain, out origGainVal, out origGainFlags) >= 0 &&
-                    ControlGetRange(pProcAmp, VideoProcAmp_Gain, out int gainMin, out int gainMax, out _, out int gainDef, out int gainCaps) >= 0 &&
+                lock (ctrlStateLock)
+                {
+                    pProcAmp = procAmp;
+                }
+
+                if (Volatile.Read(ref sourceShutdown) == 0 &&
+                    usedManualExposure &&
+                    ControlGet(procAmp, VideoProcAmp_Gain, out int gainVal, out int gainFlags) >= 0 &&
+                    ControlGetRange(procAmp, VideoProcAmp_Gain, out int gainMin, out int gainMax, out _, out int gainDef, out int gainCaps) >= 0 &&
                     (gainCaps & Flags_Manual) != 0)
                 {
                     int targetGain = Math.Clamp(gainDef, gainMin, gainMax);
-                    if (ControlSet(pProcAmp, VideoProcAmp_Gain, targetGain, Flags_Manual) >= 0)
+                    if (Volatile.Read(ref sourceShutdown) == 0 &&
+                        ControlSet(procAmp, VideoProcAmp_Gain, targetGain, Flags_Manual) >= 0)
                     {
-                        changedGain = true;
+                        lock (ctrlStateLock)
+                        {
+                            origGainVal = gainVal;
+                            origGainFlags = gainFlags;
+                            changedGain = true;
+                        }
                     }
                 }
 
-                if (config.LockBacklightAndWhiteBalance)
+                if (Volatile.Read(ref sourceShutdown) == 0 && config.LockBacklightAndWhiteBalance)
                 {
-                    if (ControlGet(pProcAmp, VideoProcAmp_BacklightCompensation, out origBacklightVal, out origBacklightFlags) >= 0 &&
-                        ControlGetRange(pProcAmp, VideoProcAmp_BacklightCompensation, out int blMin, out int blMax, out _, out _, out int blCaps) >= 0)
+                    if (Volatile.Read(ref sourceShutdown) == 0 &&
+                        ControlGet(procAmp, VideoProcAmp_BacklightCompensation, out int blVal, out int blFlagsGet) >= 0 &&
+                        ControlGetRange(procAmp, VideoProcAmp_BacklightCompensation, out int blMin, out int blMax, out _, out _, out int blCaps) >= 0)
                     {
-                        int blFlags = (blCaps & Flags_Manual) != 0 ? Flags_Manual : origBacklightFlags;
+                        int blFlags = (blCaps & Flags_Manual) != 0 ? Flags_Manual : blFlagsGet;
                         int targetBl = Math.Clamp(0, blMin, blMax);
-                        if (ControlSet(pProcAmp, VideoProcAmp_BacklightCompensation, targetBl, blFlags) >= 0)
+                        if (Volatile.Read(ref sourceShutdown) == 0 &&
+                            ControlSet(procAmp, VideoProcAmp_BacklightCompensation, targetBl, blFlags) >= 0)
                         {
-                            changedBacklight = true;
+                            lock (ctrlStateLock)
+                            {
+                                origBacklightVal = blVal;
+                                origBacklightFlags = blFlagsGet;
+                                changedBacklight = true;
+                            }
                         }
                     }
 
-                    if (ControlGet(pProcAmp, VideoProcAmp_WhiteBalance, out origWbVal, out origWbFlags) >= 0 &&
-                        ControlGetRange(pProcAmp, VideoProcAmp_WhiteBalance, out int wbMin, out int wbMax, out _, out int wbDef, out int wbCaps) >= 0 &&
+                    if (Volatile.Read(ref sourceShutdown) == 0 &&
+                        ControlGet(procAmp, VideoProcAmp_WhiteBalance, out int wbVal, out int wbFlags) >= 0 &&
+                        ControlGetRange(procAmp, VideoProcAmp_WhiteBalance, out int wbMin, out int wbMax, out _, out int wbDef, out int wbCaps) >= 0 &&
                         (wbCaps & Flags_Manual) != 0)
                     {
                         int targetWb = Math.Clamp(wbDef, wbMin, wbMax);
-                        if (ControlSet(pProcAmp, VideoProcAmp_WhiteBalance, targetWb, Flags_Manual) >= 0)
+                        if (Volatile.Read(ref sourceShutdown) == 0 &&
+                            ControlSet(procAmp, VideoProcAmp_WhiteBalance, targetWb, Flags_Manual) >= 0)
                         {
-                            changedWhiteBalance = true;
-                        }
-                    }
-                }
-            }
-
-            int maxSettleExtra = config.WaitForStableExposure ? 16 : 0;
-            int totalToRead = config.WarmupFrames + config.SampleFrames;
-            int collected = 0;
-            int validFramesSeen = 0;
-            int settleCount = 0;
-            bool settled = !config.WaitForStableExposure;
-            double? prevWarmupMeanY = null;
-            int maxReadAttempts = totalToRead + maxSettleExtra + 24;
-
-            double sumRawY = 0;
-            double sumPeripheryY = 0;
-            double sumCenterY = 0;
-            double sumDarkRatio = 0;
-            double sumTemporalNoise = 0;
-            int noisePairs = 0;
-            byte[]? prevGrid = null;
-
-            for (int iter = 0; iter < maxReadAttempts && collected < config.SampleFrames; iter++)
-            {
-                hr = ReaderReadSample(
-                    pSourceReader,
-                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-                    0,
-                    out _,
-                    out uint streamFlags,
-                    out _,
-                    out IntPtr pSample);
-
-                if (hr < 0)
-                {
-                    error = I18n.T($"Failed to read frame from webcam (0x{hr:X8}).", $"Kameradan kare okunamadı (0x{hr:X8}).");
-                    return false;
-                }
-
-                if (pSample == IntPtr.Zero)
-                {
-                    if ((streamFlags & 0x00000001) != 0)
-                    {
-                        error = I18n.T("Webcam reported a stream error.", "Kamera akış hatası bildirdi.");
-                        return false;
-                    }
-                    Thread.Sleep(15);
-                    continue;
-                }
-
-                try
-                {
-                    if (!AnalyzeSampleFrame(
-                            pSample,
-                            width,
-                            height,
-                            activeSubtype,
-                            ref prevGrid,
-                            out double frameMeanY,
-                            out double framePeripheryY,
-                            out double frameCenterY,
-                            out double frameDarkRatio,
-                            out double? frameNoise))
-                    {
-                        continue;
-                    }
-
-                    validFramesSeen++;
-
-                    if (validFramesSeen <= config.WarmupFrames)
-                    {
-                        prevWarmupMeanY = frameMeanY;
-                        continue;
-                    }
-
-                    if (!settled && validFramesSeen <= config.WarmupFrames + maxSettleExtra)
-                    {
-                        if (prevWarmupMeanY.HasValue && Math.Abs(frameMeanY - prevWarmupMeanY.Value) <= config.StabilityThresholdY)
-                        {
-                            settleCount++;
-                            if (settleCount >= 2)
+                            lock (ctrlStateLock)
                             {
-                                settled = true;
+                                origWbVal = wbVal;
+                                origWbFlags = wbFlags;
+                                changedWhiteBalance = true;
                             }
                         }
-                        else
-                        {
-                            settleCount = 0;
-                        }
-                        prevWarmupMeanY = frameMeanY;
-                        if (!settled)
-                        {
-                            continue;
-                        }
                     }
-
-                    sumRawY += frameMeanY;
-                    sumPeripheryY += framePeripheryY;
-                    sumCenterY += frameCenterY;
-                    sumDarkRatio += frameDarkRatio;
-                    if (frameNoise.HasValue)
-                    {
-                        sumTemporalNoise += frameNoise.Value;
-                        noisePairs++;
-                    }
-                    collected++;
-                }
-                finally
-                {
-                    SafeRelease(ref pSample);
                 }
             }
 
-            if (collected == 0)
+            bool settleBase = usedManualExposure || config.WaitForStableExposure;
+            long baseDeadlineMs = Math.Max(1000, NormalReadLoopDeadlineMs - sw.ElapsedMilliseconds);
+            if (!CaptureFrameBatch(
+                    pSourceReader,
+                    width,
+                    height,
+                    activeSubtype,
+                    bottomUp,
+                    negotiatedStride,
+                    config.WarmupFrames,
+                    config.SampleFrames,
+                    config.PeripheryWeightPercent,
+                    settleBase,
+                    settleBase ? BaseMaxSettleDiscardFrames : 0,
+                    baseDeadlineMs,
+                    ref sourceShutdown,
+                    out CaptureBatchResult normalResult,
+                    out string? fatalError,
+                    out bool readTimedOut,
+                    out bool batchBusy))
             {
-                error = I18n.T("Could not capture any valid video frame from webcam.", "Kameradan geçerli görüntü karesi alınamadı.");
+                cameraBusy = batchBusy;
+                error = fatalError;
+                return false;
+            }
+
+            if (normalResult.Collected == 0)
+            {
+                error = readTimedOut
+                    ? I18n.T("Timed out waiting for valid video frames from webcam.", "Kameradan geçerli görüntü karesi alınırken zaman aşımı oluştu.")
+                    : I18n.T("Could not capture any valid video frame from webcam.", "Kameradan geçerli görüntü karesi alınamadı.");
                 return false;
             }
 
@@ -460,23 +637,161 @@ public static unsafe class WebcamLightSensor
                 }
             }
 
-            double avgRawY = sumRawY / collected;
-            double avgPeripheryY = sumPeripheryY / collected;
-            double avgCenterY = sumCenterY / collected;
-            double avgDarkRatio = sumDarkRatio / collected;
-            double avgNoise = noisePairs > 0 ? sumTemporalNoise / noisePairs : 0.0;
+            CaptureBatchResult chosenResult = normalResult;
+            int extendedExposureSteps = 0;
+            bool bracketSkipped = false;
+
+            if (usedManualExposure &&
+                hasExpRange &&
+                reportedExposure.HasValue &&
+                pCamControl != IntPtr.Zero &&
+                Volatile.Read(ref sourceShutdown) == 0)
+            {
+                int baseExp = reportedExposure.Value;
+
+                if (normalResult.MedianClippedFraction > HighlightClippedThreshold)
+                {
+                    for (int step = 1; step <= HighlightMaxBracketSteps; step++)
+                    {
+                        int candExp = Math.Clamp(baseExp - step, expMin, expMax);
+                        if (candExp >= baseExp - (step - 1))
+                        {
+                            break;
+                        }
+
+                        if (!TryCaptureBracketBurst(
+                                pSourceReader,
+                                pCamControl,
+                                width,
+                                height,
+                                activeSubtype,
+                                bottomUp,
+                                negotiatedStride,
+                                config,
+                                candExp,
+                                sw,
+                                ref sourceShutdown,
+                                out CaptureBatchResult bracketResult,
+                                out string? bracketFatalError,
+                                out bool bracketBusy))
+                        {
+                            if (bracketFatalError is not null)
+                            {
+                                cameraBusy = bracketBusy;
+                                error = bracketFatalError;
+                                return false;
+                            }
+                            bracketSkipped = true;
+                            break;
+                        }
+
+                        if (bracketResult.Collected == 0)
+                        {
+                            bracketSkipped = true;
+                            break;
+                        }
+
+                        chosenResult = bracketResult;
+                        extendedExposureSteps = -step;
+                        reportedExposure = candExp;
+
+                        if (bracketResult.MedianClippedFraction <= HighlightClippedThreshold)
+                        {
+                            break;
+                        }
+                    }
+                }
+                else if (config.LowLightExtensionEnabled && normalResult.MedianEffectiveY < LowLightThresholdY)
+                {
+                    int maxAllowedExp = Math.Min(LowLightMaxExposureLog2, expMax);
+                    int extExp = Math.Min(baseExp + LowLightExposureBoostSteps, maxAllowedExp);
+                    int candidateSteps = extExp - baseExp;
+
+                    if (candidateSteps > 0)
+                    {
+                        if (!TryCaptureBracketBurst(
+                                pSourceReader,
+                                pCamControl,
+                                width,
+                                height,
+                                activeSubtype,
+                                bottomUp,
+                                negotiatedStride,
+                                config,
+                                extExp,
+                                sw,
+                                ref sourceShutdown,
+                                out CaptureBatchResult extResult,
+                                out string? extFatalError,
+                                out bool extBusy))
+                        {
+                            if (extFatalError is not null)
+                            {
+                                cameraBusy = extBusy;
+                                error = extFatalError;
+                                return false;
+                            }
+                            bracketSkipped = true;
+                        }
+                        else if (extResult.Collected > 0)
+                        {
+                            chosenResult = extResult;
+                            extendedExposureSteps = candidateSteps;
+                            reportedExposure = extExp;
+                        }
+                        else
+                        {
+                            bracketSkipped = true;
+                        }
+                    }
+                }
+            }
+
+            double scaleFactor = extendedExposureSteps == 0
+                ? 1.0
+                : Math.Pow(ExposureStepRatio, -extendedExposureSteps);
+
+            double baseEffectiveY = normalResult.MedianEffectiveY;
+            double rawUnnormalizedY = chosenResult.MedianRawY;
+            double avgRawY = chosenResult.MedianRawY * scaleFactor;
+            double avgPeripheryY = chosenResult.MedianPeripheryY * scaleFactor;
+            double avgCenterY = chosenResult.MedianCenterY * scaleFactor;
+            double unclampedEffectiveY = chosenResult.MedianEffectiveY * scaleFactor;
+            double clampedEffectiveY = Math.Clamp(unclampedEffectiveY, 0.0, 255.0);
+            double avgDarkRatio = normalResult.MedianDarkRatio;
+            double clippedFraction = chosenResult.MedianClippedFraction;
+            double frameSpread = chosenResult.FrameSpread;
+            double avgNoise = chosenResult.NoisePairs > 0
+                ? chosenResult.MedianNoise * scaleFactor
+                : normalResult.MedianNoise;
+            byte[]? lastGrid = chosenResult.LastGrid ?? normalResult.LastGrid;
 
             double estimatedLux = ComputeEstimatedLux(
-                avgPeripheryY,
-                avgCenterY,
+                unclampedEffectiveY,
                 avgDarkRatio,
                 avgNoise,
                 usedManualExposure,
                 reportedExposure,
-                config.PeripheryWeightPercent,
                 config.LuxCalibrationScaleK,
-                config.LuxCalibrationGamma,
-                out double effectiveY);
+                config.LuxCalibrationGamma);
+
+            string? dumpPath = !string.IsNullOrWhiteSpace(explicitDumpPath)
+                ? explicitDumpPath
+                : Environment.GetEnvironmentVariable("ACB_DUMP_FRAME");
+
+            if (!string.IsNullOrWhiteSpace(dumpPath) && lastGrid is not null)
+            {
+                GetGridGeometry(width, height, out int stepX, out int stepY, out int gridW, out int gridH);
+                string dumpNote = extendedExposureSteps != 0
+                    ? $"{rowOrderNote} | ext={extendedExposureSteps:+0;-0;0}"
+                    : (bracketSkipped ? $"{rowOrderNote} | bracket skipped" : rowOrderNote);
+                if (!FrameDump.TrySaveGridPng(dumpPath, lastGrid, gridW, gridH, width, height, stepX, stepY, dumpNote, out string? dumpErr) &&
+                    !string.IsNullOrWhiteSpace(explicitDumpPath))
+                {
+                    error = dumpErr;
+                    return false;
+                }
+            }
 
             sw.Stop();
             measurement = new LightMeasurement(
@@ -488,39 +803,34 @@ public static unsafe class WebcamLightSensor
                 Math.Round(avgRawY, 2),
                 Math.Round(avgPeripheryY, 2),
                 Math.Round(avgCenterY, 2),
-                Math.Round(effectiveY, 2),
+                Math.Round(clampedEffectiveY, 2),
                 Math.Round(avgNoise, 2),
                 Math.Round(avgDarkRatio, 3),
                 Math.Round(estimatedLux, 1),
-                sw.ElapsedMilliseconds);
+                sw.ElapsedMilliseconds,
+                extendedExposureSteps,
+                Math.Round(clippedFraction, 4),
+                Math.Round(frameSpread, 4),
+                Math.Round(rawUnnormalizedY, 2),
+                Math.Round(unclampedEffectiveY, 2),
+                Math.Round(baseEffectiveY, 2),
+                bracketSkipped);
 
             return true;
         }
         finally
         {
-            // Always restore auto exposure, gain, backlight & white balance before releasing camera
-            if (changedWhiteBalance && pProcAmp != IntPtr.Zero)
+            // Dispose watchdog and wait for any in-flight callback before touching COM pointers
+            if (watchdog is not null)
             {
-                int restoreFlags = (origWbFlags & Flags_Auto) != 0 ? Flags_Auto : origWbFlags;
-                ControlSet(pProcAmp, VideoProcAmp_WhiteBalance, origWbVal, restoreFlags);
+                using var watchdogDone = new ManualResetEvent(false);
+                if (watchdog.Dispose(watchdogDone))
+                {
+                    watchdogDone.WaitOne();
+                }
             }
 
-            if (changedBacklight && pProcAmp != IntPtr.Zero)
-            {
-                ControlSet(pProcAmp, VideoProcAmp_BacklightCompensation, origBacklightVal, origBacklightFlags);
-            }
-
-            if (changedGain && pProcAmp != IntPtr.Zero)
-            {
-                int restoreFlags = (origGainFlags & Flags_Auto) != 0 ? Flags_Auto : origGainFlags;
-                ControlSet(pProcAmp, VideoProcAmp_Gain, origGainVal, restoreFlags);
-            }
-
-            if (changedExposure && pCamControl != IntPtr.Zero)
-            {
-                int restoreFlags = (origExpFlags & Flags_Auto) != 0 ? Flags_Auto : origExpFlags;
-                ControlSet(pCamControl, CameraControl_Exposure, origExpVal, restoreFlags);
-            }
+            RestoreCameraControls();
 
             SafeRelease(ref pProcAmp);
             SafeRelease(ref pCamControl);
@@ -529,7 +839,10 @@ public static unsafe class WebcamLightSensor
 
             if (pMediaSource != IntPtr.Zero)
             {
-                MediaSourceShutdown(pMediaSource);
+                if (Interlocked.Exchange(ref sourceShutdown, 1) == 0)
+                {
+                    MediaSourceShutdown(pMediaSource);
+                }
                 SafeRelease(ref pMediaSource);
             }
 
@@ -556,31 +869,326 @@ public static unsafe class WebcamLightSensor
         }
     }
 
-    private static double ComputeEstimatedLux(
-        double peripheryY,
-        double centerY,
-        double darkRatio,
-        double temporalNoise,
-        bool usedManualExposure,
-        int? reportedExposure,
+    private struct CaptureBatchResult
+    {
+        public int Collected;
+        public int NoisePairs;
+        public double MedianRawY;
+        public double MedianPeripheryY;
+        public double MedianCenterY;
+        public double MedianEffectiveY;
+        public double MedianDarkRatio;
+        public double MedianClippedFraction;
+        public double MedianNoise;
+        public double FrameSpread;
+        public byte[]? LastGrid;
+    }
+
+    private static bool TryCaptureBracketBurst(
+        IntPtr pSourceReader,
+        IntPtr pCamControl,
+        int width,
+        int height,
+        Guid activeSubtype,
+        bool bottomUp,
+        int negotiatedStride,
+        AppConfig config,
+        int targetExposure,
+        System.Diagnostics.Stopwatch totalSw,
+        ref int sourceShutdown,
+        out CaptureBatchResult result,
+        out string? fatalError,
+        out bool cameraBusy)
+    {
+        result = default;
+        fatalError = null;
+        cameraBusy = false;
+
+        long remainingBudgetMs = NormalReadLoopDeadlineMs - totalSw.ElapsedMilliseconds;
+        if (remainingBudgetMs < MinBracketRemainingBudgetMs)
+        {
+            return false;
+        }
+
+        if (ControlSet(pCamControl, CameraControl_Exposure, targetExposure, Flags_Manual) < 0)
+        {
+            return false;
+        }
+
+        int bracketSamples = Math.Clamp(config.SampleFrames, BracketMinSampleFrames, BracketMaxSampleFrames);
+        if (!CaptureFrameBatch(
+                pSourceReader,
+                width,
+                height,
+                activeSubtype,
+                bottomUp,
+                negotiatedStride,
+                BracketWarmupFrames,
+                bracketSamples,
+                config.PeripheryWeightPercent,
+                waitForStableExposure: true,
+                BracketMaxSettleDiscardFrames,
+                remainingBudgetMs,
+                ref sourceShutdown,
+                out result,
+                out fatalError,
+                out _,
+                out cameraBusy))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool CaptureFrameBatch(
+        IntPtr pSourceReader,
+        int width,
+        int height,
+        Guid activeSubtype,
+        bool bottomUp,
+        int negotiatedStride,
+        int warmupFrames,
+        int sampleFrames,
         int peripheryWeightPercent,
-        double scaleK,
-        double gamma,
-        out double effectiveY)
+        bool waitForStableExposure,
+        int maxSettleDiscard,
+        long deadlineMs,
+        ref int sourceShutdown,
+        out CaptureBatchResult result,
+        out string? fatalError,
+        out bool readTimedOut,
+        out bool cameraBusy)
+    {
+        result = default;
+        fatalError = null;
+        readTimedOut = false;
+        cameraBusy = false;
+
+        int targetSamples = Math.Max(1, sampleFrames);
+        int maxReadAttempts = warmupFrames + maxSettleDiscard + targetSamples + MaxSpreadExtraFrames + 24;
+        int validFramesSeen = 0;
+        int settleDiscarded = 0;
+        bool settled = !waitForStableExposure;
+        bool extraTriggered = false;
+        double? prevWarmupMeanY = null;
+
+        var rawYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
+        var peripheryYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
+        var centerYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
+        var effectiveYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
+        var darkRatios = new List<double>(targetSamples + MaxSpreadExtraFrames);
+        var clippedFractions = new List<double>(targetSamples + MaxSpreadExtraFrames);
+        var noises = new List<double>(targetSamples + MaxSpreadExtraFrames);
+        byte[]? prevGrid = null;
+
+        var readLoopSw = System.Diagnostics.Stopwatch.StartNew();
+
+        for (int iter = 0; iter < maxReadAttempts && effectiveYs.Count < targetSamples; iter++)
+        {
+            if (readLoopSw.ElapsedMilliseconds >= deadlineMs)
+            {
+                readTimedOut = true;
+                break;
+            }
+
+            int hr = ReaderReadSample(
+                pSourceReader,
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                0,
+                out _,
+                out uint streamFlags,
+                out _,
+                out IntPtr pSample);
+
+            if (Volatile.Read(ref sourceShutdown) != 0)
+            {
+                SafeRelease(ref pSample);
+                fatalError = I18n.T(
+                    "Webcam operation timed out and was aborted.",
+                    "Kamera işlemi zaman aşımına uğradı ve iptal edildi.");
+                return false;
+            }
+
+            if (hr < 0)
+            {
+                if (IsCameraBusyHResult(hr))
+                {
+                    cameraBusy = true;
+                    fatalError = $"{GetCameraBusyMessage()} (0x{hr:X8})";
+                }
+                else
+                {
+                    fatalError = I18n.T($"Failed to read frame from webcam (0x{hr:X8}).", $"Kameradan kare okunamadı (0x{hr:X8}).");
+                }
+                return false;
+            }
+
+            if (pSample == IntPtr.Zero)
+            {
+                if ((streamFlags & 0x00000001) != 0)
+                {
+                    fatalError = I18n.T("Webcam reported a stream error.", "Kamera akış hatası bildirdi.");
+                    return false;
+                }
+                Thread.Sleep(15);
+                continue;
+            }
+
+            try
+            {
+                if (!AnalyzeSampleFrame(
+                        pSample,
+                        width,
+                        height,
+                        activeSubtype,
+                        bottomUp,
+                        negotiatedStride,
+                        ref prevGrid,
+                        out double frameMeanY,
+                        out double framePeripheryY,
+                        out double frameCenterY,
+                        out double frameDarkRatio,
+                        out double frameClippedFraction,
+                        out double? frameNoise))
+                {
+                    continue;
+                }
+
+                validFramesSeen++;
+
+                if (validFramesSeen <= warmupFrames)
+                {
+                    prevWarmupMeanY = frameMeanY;
+                    continue;
+                }
+
+                if (!settled)
+                {
+                    settleDiscarded++;
+                    if ((prevWarmupMeanY.HasValue && AreConsecutiveFramesSettled(prevWarmupMeanY.Value, frameMeanY)) ||
+                        settleDiscarded >= maxSettleDiscard)
+                    {
+                        settled = true;
+                    }
+
+                    prevWarmupMeanY = frameMeanY;
+                    if (!settled)
+                    {
+                        continue;
+                    }
+                }
+
+                double frameEffectiveY = ComputeEffectiveY(framePeripheryY, frameCenterY, peripheryWeightPercent);
+                rawYs.Add(frameMeanY);
+                peripheryYs.Add(framePeripheryY);
+                centerYs.Add(frameCenterY);
+                effectiveYs.Add(frameEffectiveY);
+                darkRatios.Add(frameDarkRatio);
+                clippedFractions.Add(frameClippedFraction);
+                if (frameNoise.HasValue)
+                {
+                    noises.Add(frameNoise.Value);
+                }
+
+                if (!extraTriggered && effectiveYs.Count == sampleFrames)
+                {
+                    double med = ComputeMedian(effectiveYs);
+                    double spread = ComputeRelativeSpread(effectiveYs, med);
+                    if (spread > SpreadExtraTriggerFraction)
+                    {
+                        extraTriggered = true;
+                        targetSamples += MaxSpreadExtraFrames;
+                    }
+                }
+            }
+            finally
+            {
+                SafeRelease(ref pSample);
+            }
+        }
+
+        if (effectiveYs.Count > 0)
+        {
+            double medianEffectiveY = ComputeMedian(effectiveYs);
+            result = new CaptureBatchResult
+            {
+                Collected = effectiveYs.Count,
+                NoisePairs = noises.Count,
+                MedianRawY = ComputeMedian(rawYs),
+                MedianPeripheryY = ComputeMedian(peripheryYs),
+                MedianCenterY = ComputeMedian(centerYs),
+                MedianEffectiveY = medianEffectiveY,
+                MedianDarkRatio = ComputeMedian(darkRatios),
+                MedianClippedFraction = ComputeMedian(clippedFractions),
+                MedianNoise = noises.Count > 0 ? ComputeMedian(noises) : 0.0,
+                FrameSpread = ComputeRelativeSpread(effectiveYs, medianEffectiveY),
+                LastGrid = prevGrid
+            };
+        }
+
+        return true;
+    }
+
+    private static bool AreConsecutiveFramesSettled(double prevY, double curY)
+    {
+        double denom = Math.Max(Math.Max(prevY, curY), SettleMinDenominatorY);
+        return Math.Abs(curY - prevY) / denom < SettleMaxRelativeDiff;
+    }
+
+    private static double ComputeMedian(List<double> values)
+    {
+        if (values.Count == 0) return 0.0;
+        var sorted = new double[values.Count];
+        values.CopyTo(sorted);
+        Array.Sort(sorted);
+        int mid = sorted.Length / 2;
+        return (sorted.Length & 1) == 1
+            ? sorted[mid]
+            : (sorted[mid - 1] + sorted[mid]) * 0.5;
+    }
+
+    private static double ComputeRelativeSpread(List<double> values, double median)
+    {
+        if (values.Count <= 1) return 0.0;
+        double min = values[0];
+        double max = values[0];
+        for (int i = 1; i < values.Count; i++)
+        {
+            if (values[i] < min) min = values[i];
+            if (values[i] > max) max = values[i];
+        }
+        double range = max - min;
+        if (range <= 1e-6) return 0.0;
+        double denom = Math.Max(median, SettleMinDenominatorY);
+        return range / denom;
+    }
+
+    private static double ComputeEffectiveY(double peripheryY, double centerY, int peripheryWeightPercent)
     {
         double basePeripheryWeight = Math.Clamp(peripheryWeightPercent / 100.0, 0.0, 1.0);
         // Mitigate laptop screen reflection off user's face in dark rooms
         double peripheryWeight = (peripheryY < 28.0 && centerY > peripheryY * 1.9)
             ? Math.Max(basePeripheryWeight, 0.85)
             : basePeripheryWeight;
-        effectiveY = peripheryWeight * peripheryY + (1.0 - peripheryWeight) * centerY;
+        return peripheryWeight * peripheryY + (1.0 - peripheryWeight) * centerY;
+    }
 
-        double sensorY = effectiveY;
+    private static double ComputeEstimatedLux(
+        double unclampedEffectiveY,
+        double darkRatio,
+        double temporalNoise,
+        bool usedManualExposure,
+        int? reportedExposure,
+        double scaleK,
+        double gamma)
+    {
+        double sensorY = unclampedEffectiveY;
         if (!usedManualExposure)
         {
             // Auto-Exposure fallback: compensate for AGC noise boost & shadow ratio
             double noisePenalty = Math.Clamp((temporalNoise - 1.8) * 5.2, 0.0, 48.0);
-            sensorY = Math.Max(0.0, effectiveY * (1.0 - 0.35 * darkRatio) - noisePenalty * 1.3);
+            sensorY = Math.Max(0.0, unclampedEffectiveY * (1.0 - 0.35 * darkRatio) - noisePenalty * 1.3);
 
             if (reportedExposure.HasValue && reportedExposure.Value <= -1 && reportedExposure.Value >= -11)
             {
@@ -590,14 +1198,35 @@ public static unsafe class WebcamLightSensor
             }
         }
 
-        if (sensorY <= 0.5)
-        {
-            return 0.0;
-        }
+        return AppConfig.EstimateLuxFromSensorY(sensorY, scaleK, gamma);
+    }
 
-        // Inverse of calibrated CMOS response: EffectiveY = scaleK * (Lux ^ gamma)
-        double estLux = Math.Pow(sensorY / scaleK, 1.0 / gamma);
-        return Math.Clamp(estLux, 0.0, 10000.0);
+    private static void GetGridGeometry(int width, int height, out int stepX, out int stepY, out int gridW, out int gridH)
+    {
+        stepX = Math.Max(2, width / 96);
+        stepY = Math.Max(2, height / 72);
+        gridW = (width + stepX - 1) / stepX;
+        gridH = (height + stepY - 1) / stepY;
+    }
+
+    private static double ComputeTopTrimmedMean(ReadOnlySpan<int> hist, int totalCount, double dropTopFraction)
+    {
+        if (totalCount <= 0) return 0.0;
+        int drop = (int)(totalCount * dropTopFraction);
+        int keep = totalCount - drop;
+        if (keep <= 0) keep = totalCount;
+
+        long sum = 0;
+        int remaining = keep;
+        for (int v = 0; v < 256 && remaining > 0; v++)
+        {
+            int c = hist[v];
+            if (c <= 0) continue;
+            int take = c < remaining ? c : remaining;
+            sum += (long)v * take;
+            remaining -= take;
+        }
+        return (double)sum / keep;
     }
 
     private static bool AnalyzeSampleFrame(
@@ -605,14 +1234,17 @@ public static unsafe class WebcamLightSensor
         int width,
         int height,
         Guid subtype,
+        bool bottomUp,
+        int negotiatedStride,
         ref byte[]? prevGrid,
         out double meanY,
         out double peripheryY,
         out double centerY,
         out double darkRatio,
+        out double clippedFraction,
         out double? temporalNoise)
     {
-        meanY = peripheryY = centerY = darkRatio = 0;
+        meanY = peripheryY = centerY = darkRatio = clippedFraction = 0;
         temporalNoise = null;
 
         if (SampleConvertToContiguousBuffer(pSample, out IntPtr pBuffer) < 0 || pBuffer == IntPtr.Zero)
@@ -629,10 +1261,7 @@ public static unsafe class WebcamLightSensor
 
             try
             {
-                int stepX = Math.Max(2, width / 96);
-                int stepY = Math.Max(2, height / 72);
-                int gridW = (width + stepX - 1) / stepX;
-                int gridH = (height + stepY - 1) / stepY;
+                GetGridGeometry(width, height, out int stepX, out int stepY, out int gridW, out int gridH);
                 int gridCount = gridW * gridH;
 
                 byte[] curGrid = new byte[gridCount];
@@ -641,21 +1270,30 @@ public static unsafe class WebcamLightSensor
                 bool isYuy2 = subtype == MFVideoFormat_YUY2;
                 bool isNv12 = subtype == MFVideoFormat_NV12;
 
+                int absNegotiated = negotiatedStride != 0 ? Math.Abs(negotiatedStride) : 0;
                 int rowStride;
                 if (isRgb32)
                 {
-                    rowStride = (int)(currentLen / (uint)height);
-                    if (rowStride < width * 4) return false;
+                    int minStride = width * 4;
+                    rowStride = (absNegotiated >= minStride && (ulong)absNegotiated * (ulong)height <= currentLen)
+                        ? absNegotiated
+                        : (int)(currentLen / (uint)height);
+                    if (rowStride < minStride) return false;
                 }
                 else if (isYuy2)
                 {
-                    rowStride = (int)(currentLen / (uint)height);
-                    if (rowStride < width * 2) return false;
+                    int minStride = width * 2;
+                    rowStride = (absNegotiated >= minStride && (ulong)absNegotiated * (ulong)height <= currentLen)
+                        ? absNegotiated
+                        : (int)(currentLen / (uint)height);
+                    if (rowStride < minStride) return false;
                 }
                 else if (isNv12)
                 {
                     // NV12 total size = stride * height * 3 / 2
-                    rowStride = (int)((currentLen * 2) / (uint)(height * 3));
+                    rowStride = (absNegotiated >= width && ((ulong)absNegotiated * (ulong)height * 3UL) / 2UL <= currentLen)
+                        ? absNegotiated
+                        : (int)((currentLen * 2) / (uint)(height * 3));
                     if (rowStride < width) rowStride = width;
                     if ((uint)(rowStride * height) > currentLen) return false;
                 }
@@ -664,10 +1302,13 @@ public static unsafe class WebcamLightSensor
                     return false;
                 }
 
-                long sumAll = 0;
-                long sumPeriphery = 0, cntPeriphery = 0;
-                long sumCenter = 0, cntCenter = 0;
+                Span<int> histPeriphery = stackalloc int[256];
+                Span<int> histCenter = stackalloc int[256];
+                Span<int> histAll = stackalloc int[256];
+                int cntPeriphery = 0;
+                int cntCenter = 0;
                 int darkCount = 0;
+                int clippedCount = 0;
                 int idx = 0;
 
                 int xLeft = (int)(width * 0.22);
@@ -676,7 +1317,8 @@ public static unsafe class WebcamLightSensor
 
                 for (int y = 0; y < height; y += stepY)
                 {
-                    byte* row = pData + (y * rowStride);
+                    int memRow = bottomUp ? (height - 1 - y) : y;
+                    byte* row = pData + (memRow * rowStride);
                     for (int x = 0; x < width; x += stepX)
                     {
                         byte lum;
@@ -701,21 +1343,24 @@ public static unsafe class WebcamLightSensor
                         }
 
                         curGrid[idx++] = lum;
-                        sumAll += lum;
 
                         if (lum < 22)
                         {
                             darkCount++;
                         }
+                        if (lum >= 250)
+                        {
+                            clippedCount++;
+                        }
 
                         if (y < yUpper || x < xLeft || x > xRight)
                         {
-                            sumPeriphery += lum;
+                            histPeriphery[lum]++;
                             cntPeriphery++;
                         }
                         else
                         {
-                            sumCenter += lum;
+                            histCenter[lum]++;
                             cntCenter++;
                         }
                     }
@@ -723,10 +1368,20 @@ public static unsafe class WebcamLightSensor
 
                 if (idx == 0) return false;
 
-                meanY = (double)sumAll / idx;
-                peripheryY = cntPeriphery > 0 ? (double)sumPeriphery / cntPeriphery : meanY;
-                centerY = cntCenter > 0 ? (double)sumCenter / cntCenter : meanY;
+                for (int v = 0; v < 256; v++)
+                {
+                    histAll[v] = histPeriphery[v] + histCenter[v];
+                }
+
+                meanY = ComputeTopTrimmedMean(histAll, idx, TrimmedMeanDropTopFraction);
+                peripheryY = cntPeriphery > 0
+                    ? ComputeTopTrimmedMean(histPeriphery, cntPeriphery, TrimmedMeanDropTopFraction)
+                    : meanY;
+                centerY = cntCenter > 0
+                    ? ComputeTopTrimmedMean(histCenter, cntCenter, TrimmedMeanDropTopFraction)
+                    : meanY;
                 darkRatio = (double)darkCount / idx;
+                clippedFraction = (double)clippedCount / idx;
 
                 if (prevGrid is not null && prevGrid.Length == idx)
                 {
@@ -752,11 +1407,23 @@ public static unsafe class WebcamLightSensor
         }
     }
 
-    private static void ConfigureOptimalVideoFormat(IntPtr pReader, out int width, out int height, out Guid activeSubtype)
+    private static void ConfigureOptimalVideoFormat(
+        IntPtr pReader,
+        out int width,
+        out int height,
+        out Guid activeSubtype,
+        out int negotiatedStride,
+        out bool bottomUp,
+        out string rowOrderNote,
+        out int busyHr)
     {
         width = 0;
         height = 0;
         activeSubtype = Guid.Empty;
+        negotiatedStride = 0;
+        bottomUp = false;
+        rowOrderNote = "top-down (unknown)";
+        busyHr = 0;
 
         int bestNativeIdx = -1;
         int bestScore = int.MaxValue;
@@ -764,8 +1431,13 @@ public static unsafe class WebcamLightSensor
 
         for (uint i = 0; i < 64; i++)
         {
-            if (ReaderGetNativeMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, i, out IntPtr pNative) < 0 || pNative == IntPtr.Zero)
+            int nativeHr = ReaderGetNativeMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, i, out IntPtr pNative);
+            if (nativeHr < 0 || pNative == IntPtr.Zero)
             {
+                if (IsCameraBusyHResult(nativeHr))
+                {
+                    busyHr = nativeHr;
+                }
                 break;
             }
 
@@ -830,7 +1502,12 @@ public static unsafe class WebcamLightSensor
                     AttrSetUINT64(pRgbType, MF_MT_FRAME_SIZE, packed);
                 }
 
-                if (ReaderSetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, pRgbType) < 0 && bestW > 0)
+                int setRgbHr = ReaderSetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, pRgbType);
+                if (IsCameraBusyHResult(setRgbHr))
+                {
+                    busyHr = setRgbHr;
+                }
+                if (setRgbHr < 0 && bestW > 0)
                 {
                     // Retry RGB32 without forcing frame size
                     if (MFCreateMediaType(out IntPtr pRgbAny) >= 0 && pRgbAny != IntPtr.Zero)
@@ -839,7 +1516,11 @@ public static unsafe class WebcamLightSensor
                         {
                             AttrSetGUID(pRgbAny, MF_MT_MAJOR_TYPE, MFMediaType_Video);
                             AttrSetGUID(pRgbAny, MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                            ReaderSetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, pRgbAny);
+                            int setAnyHr = ReaderSetCurrentMediaType(pReader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, pRgbAny);
+                            if (IsCameraBusyHResult(setAnyHr))
+                            {
+                                busyHr = setAnyHr;
+                            }
                         }
                         finally
                         {
@@ -865,12 +1546,80 @@ public static unsafe class WebcamLightSensor
                     height = (int)(fs & 0xFFFFFFFF);
                 }
                 AttrGetGUID(pCurrent, MF_MT_SUBTYPE, out activeSubtype);
+
+                if (AttrGetUINT32(pCurrent, MF_MT_DEFAULT_STRIDE, out uint strideU32) >= 0)
+                {
+                    int defaultStride = unchecked((int)strideU32);
+                    if (defaultStride != 0)
+                    {
+                        negotiatedStride = defaultStride;
+                        bottomUp = defaultStride < 0;
+                        rowOrderNote = bottomUp
+                            ? $"bottom-up (MF_MT_DEFAULT_STRIDE={defaultStride})"
+                            : $"top-down (MF_MT_DEFAULT_STRIDE={defaultStride})";
+                    }
+                }
+
+                if (negotiatedStride == 0)
+                {
+                    bottomUp = false;
+                    if (activeSubtype == MFVideoFormat_NV12 || activeSubtype == MFVideoFormat_YUY2)
+                    {
+                        string fmt = activeSubtype == MFVideoFormat_NV12 ? "NV12" : "YUY2";
+                        rowOrderNote = $"top-down (MF_MT_DEFAULT_STRIDE missing; {fmt})";
+                    }
+                    else if (activeSubtype == MFVideoFormat_RGB32 || activeSubtype == MFVideoFormat_ARGB32)
+                    {
+                        // Keep current top-down behaviour when MF_MT_DEFAULT_STRIDE is missing for RGB32 and record it
+                        rowOrderNote = "top-down (MF_MT_DEFAULT_STRIDE missing for RGB32; kept current)";
+                    }
+                    else
+                    {
+                        rowOrderNote = "top-down (MF_MT_DEFAULT_STRIDE missing)";
+                    }
+                }
             }
             finally
             {
                 SafeRelease(ref pCurrent);
             }
         }
+    }
+
+    private static int SelectCameraIndex(IntPtr* devices, uint deviceCount, string? cameraNameFilter, out string selectedName)
+    {
+        selectedName = "Integrated Webcam";
+        int selectedIndex = -1;
+
+        for (int pass = 0; pass < 2 && selectedIndex < 0; pass++)
+        {
+            for (int i = 0; i < (int)deviceCount; i++)
+            {
+                string name = GetFriendlyName(devices[i]) ?? $"Camera #{i}";
+
+                if (!string.IsNullOrWhiteSpace(cameraNameFilter))
+                {
+                    if (name.Contains(cameraNameFilter, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedIndex = i;
+                        selectedName = name;
+                        break;
+                    }
+                    continue;
+                }
+
+                if (pass == 0 && IsLikelyIrOrVirtualCamera(name))
+                {
+                    continue;
+                }
+
+                selectedIndex = i;
+                selectedName = name;
+                break;
+            }
+        }
+
+        return selectedIndex;
     }
 
     private static bool IsLikelyIrOrVirtualCamera(string name)
@@ -883,12 +1632,18 @@ public static unsafe class WebcamLightSensor
             || name.Contains("Nvidia Broadcast", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string? GetFriendlyName(IntPtr pActivate)
+    private static string? GetFriendlyName(IntPtr pActivate) =>
+        GetAttrAllocatedString(pActivate, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME);
+
+    private static string? GetSymbolicLink(IntPtr pActivate) =>
+        GetAttrAllocatedString(pActivate, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);
+
+    private static string? GetAttrAllocatedString(IntPtr pActivate, Guid key)
     {
-        Guid key = MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME;
         IntPtr pStr = IntPtr.Zero;
         uint cch = 0;
         var vtbl = *(IntPtr**)pActivate;
+        // IMFAttributes::GetAllocatedString = vtable[13] (mfobjects.h)
         var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, uint*, int>)vtbl[13];
         int hr = fn(pActivate, &key, &pStr, &cch);
         if (hr >= 0 && pStr != IntPtr.Zero)
@@ -916,6 +1671,16 @@ public static unsafe class WebcamLightSensor
             release(pUnk);
             pUnk = IntPtr.Zero;
         }
+    }
+
+    private static int AttrGetUINT32(IntPtr pAttr, Guid key, out uint val)
+    {
+        uint tmp = 0;
+        var vtbl = *(IntPtr**)pAttr;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint*, int>)vtbl[7];
+        int hr = fn(pAttr, &key, &tmp);
+        val = tmp;
+        return hr;
     }
 
     private static int AttrGetUINT64(IntPtr pAttr, Guid key, out ulong val)
