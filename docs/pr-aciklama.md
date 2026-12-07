@@ -19,6 +19,7 @@ Selam! Uygulamayı ASUS ROG Strix G16'mda bir süre kullandım ve geliştirdim. 
 - Elle parlaklık değiştirince "Bunu hatırlayayım mı?" bildirimi çıkıyor ve eğri öğreniliyor.
 - Kalibrasyon grafiğindeki noktalar sürüklenebiliyor; çift tıkla ekleme, sağ tıkla silme, Ctrl+Z ile geri alma var.
 - Pencereyi X ile kapatınca uygulama saatin yanında kalıyor (tıkla: pencereyi aç; sağ tık: Şimdi Ayarla / Aç / Çıkış). Çıkış deyince tamamen kapanıyor. İkinci açılış yeni pencere açmıyor, mevcut pencereyi getiriyor. Ölçümü yine zamanlanmış görevler yapıyor.
+- Windows açılışında pencere açmadan saatin yanında başlıyor (`--tray`). Kurulumda seçenek olarak geliyor, Ayarlar → Başlangıç'tan kapatılabiliyor.
 
 ### Kurulum
 - Inno Setup ile tek dosyalık kurulum (`build-setup.ps1`). .NET ve yönetici izni gerektirmiyor.
