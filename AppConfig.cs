@@ -41,9 +41,15 @@ public sealed class LuxCurvePoint
 
 public sealed class AppConfig
 {
-    public const int CurrentMeasurementScaleVersion = 2;
+    public const int CurrentMeasurementScaleVersion = 3;
 
-    // Schema version for sensor luminance scale (1 = legacy -5 exposure, 2 = -3 exposure scale)
+    // Lux fit for the -3 exposure scale, measured 7 Dec 2026 with a phone lux meter (23 / 224 / 310 lux, about +-10%)
+    public const double DefaultLuxScaleK = 5.136;
+    public const double DefaultLuxGamma = 0.7727;
+    private const double LegacyLuxScaleK = 15.427;
+    private const double LegacyLuxGamma = 0.2936;
+
+    // Schema version for sensor luminance scale (1 = legacy -5 exposure, 2 = -3 exposure scale, 3 = -3 scale + lux fit)
     public int MeasurementScaleVersion { get; set; } = CurrentMeasurementScaleVersion;
     // "auto" (detect OS display language), "en", or "tr"
     public string Language { get; set; } = "auto";
@@ -64,8 +70,8 @@ public sealed class AppConfig
     public int PeripheryWeightPercent { get; set; } = 75; // % weight on upper/outer room area vs center
 
     // Lux estimation parameters (used for display & EstimatedLux mode)
-    public double LuxCalibrationScaleK { get; set; } = 15.427;
-    public double LuxCalibrationGamma { get; set; } = 0.2936;
+    public double LuxCalibrationScaleK { get; set; } = DefaultLuxScaleK;
+    public double LuxCalibrationGamma { get; set; } = DefaultLuxGamma;
 
     // Brightness limits & behavior
     public int MinBrightness { get; set; } = 10;
@@ -309,28 +315,47 @@ public sealed class AppConfig
             return false;
         }
 
-        try
+        // Version 1 (-5 exposure scale): curve and exposure must change. Version 2: only the lux fit may be stale.
+        bool fullScaleMigration = detectedVersion < 2;
+
+        if (fullScaleMigration)
         {
-            string backupPath = Path.Combine(dataDirectory, "config.olcek1-yedek.json");
-            if (!File.Exists(backupPath) && File.Exists(configPath))
+            try
             {
-                File.Copy(configPath, backupPath, overwrite: false);
+                string backupPath = Path.Combine(dataDirectory, "config.olcek1-yedek.json");
+                if (!File.Exists(backupPath) && File.Exists(configPath))
+                {
+                    File.Copy(configPath, backupPath, overwrite: false);
+                }
             }
-        }
-        catch
-        {
-            // Ignore backup errors if folder is not writable
+            catch
+            {
+                // Ignore backup errors if folder is not writable
+            }
         }
 
         // Apply language and clamp Min/MaxBrightness before rebuilding localized default curve
         Validate();
 
-        FixedExposureLog2Sec = -3;
-        LowLightExtensionEnabled = true;
-        SensorCurve = CreateDefaultSensorCurve(MinBrightness, MaxBrightness);
-        MeasurementScaleVersion = CurrentMeasurementScaleVersion;
+        if (fullScaleMigration)
+        {
+            FixedExposureLog2Sec = -3;
+            LowLightExtensionEnabled = true;
+            SensorCurve = CreateDefaultSensorCurve(MinBrightness, MaxBrightness);
+            clearPendingLearn?.Invoke();
+        }
 
-        clearPendingLearn?.Invoke();
+        // Replace the old lux fit unless the user already calibrated it themselves
+        bool hasLegacyLuxFit =
+            Math.Abs(LuxCalibrationScaleK - LegacyLuxScaleK) < 0.001 &&
+            Math.Abs(LuxCalibrationGamma - LegacyLuxGamma) < 0.0001;
+        if (fullScaleMigration || hasLegacyLuxFit)
+        {
+            LuxCalibrationScaleK = DefaultLuxScaleK;
+            LuxCalibrationGamma = DefaultLuxGamma;
+        }
+
+        MeasurementScaleVersion = CurrentMeasurementScaleVersion;
 
         try
         {
@@ -715,8 +740,8 @@ public sealed class AppConfig
         }
         else
         {
-            scaleK = 15.427;
-            gamma = 0.2936;
+            scaleK = DefaultLuxScaleK;
+            gamma = DefaultLuxGamma;
         }
     }
 }

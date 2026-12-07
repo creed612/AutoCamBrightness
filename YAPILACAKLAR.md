@@ -110,4 +110,12 @@ Akış: Antigravity kodlar → Claude inceler → kullanıcı en son sonucu ince
   (karanlık / tek küçük lamba / loş oda / normal oda / aydınlık — 5 nokta).
 - 4.3 satır sırası düzeltilirse çevre/merkez bölgesi değişir → yeniden kalibre.
 - Lux tahmini (K, gamma) 4.x sonrası yeniden hesaplanmalı.
+- [x] 7 Aralık lux kalibrasyonu (telefon lux ölçer, -3 ölçeği): 224 lux ↔ Y~310, 23 lux ↔ Y 58,5, 310 lux ↔ Y 464 (3 nokta, log-uyum) → K=5,136, gamma=0,7727 (hata ±%10) (kullanıcı config'ine yazıldı; kod varsayılanı hâlâ 15,427/0,2936)
 - Not (6 Aralık deneme ölçümü): oda ışığında Y=107, tahmin ~742 Lux çıktı → Lux tahmini abartılı, K/gamma kalibrasyonu şart.
+
+## 7 Aralık akşam — Claude doğrudan kodladı (Antigravity yok)
+- [x] Saatin yanında simge: X ile kapatınca tepside kalır, sağ tık Çıkış ile tamamen kapanır; ikinci açılış mevcut pencereyi getirir
+- [x] Kurulum/kaldırma çalışan uygulamayı GuiExit sinyaliyle kapatır (eski sürümlerde taskkill yedeği)
+- [x] Lux varsayılanı K=5,136 gamma=0,7727 (ölçek sürümü 3; kalibre edilmemiş eski değerler bir kez güncellenir)
+- [x] Kart satırlarında koyu çizgiler: kenar yumuşatma açıkken dolgu yarım piksel kalıyordu (RoundedCard.PaintChildInCard)
+- [x] Grafik: çizgi ilk/son noktadan grafiğin kenarına kadar düz devam eder

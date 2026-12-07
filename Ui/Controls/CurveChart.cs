@@ -598,9 +598,23 @@ internal sealed class CurveChart : Control
 
         if (_screenPts.Length >= 2)
         {
-            using var curvePath = BuildLinearPath(_screenPts);
+            // Brightness stays at the first/last point's value outside the points (AppConfig clamps),
+            // so draw the curve flat out to both edges of the plot instead of leaving a blank area.
+            var linePts = new List<PointF>(_screenPts.Length + 2);
+            if (_screenPts[0].X > plot.Left + 0.5f)
+            {
+                linePts.Add(new PointF(plot.Left, _screenPts[0].Y));
+            }
+            linePts.AddRange(_screenPts);
+            if (_screenPts[^1].X < plot.Right - 0.5f)
+            {
+                linePts.Add(new PointF(plot.Right, _screenPts[^1].Y));
+            }
+            var curvePts = linePts.ToArray();
+
+            using var curvePath = BuildLinearPath(curvePts);
             using var areaPath = (GraphicsPath)curvePath.Clone();
-            areaPath.AddLine(_screenPts[^1].X, plot.Bottom, _screenPts[0].X, plot.Bottom);
+            areaPath.AddLine(curvePts[^1].X, plot.Bottom, curvePts[0].X, plot.Bottom);
             areaPath.CloseFigure();
 
             var gradRect = new RectangleF(plot.Left, plot.Top, plot.Width, plot.Height);

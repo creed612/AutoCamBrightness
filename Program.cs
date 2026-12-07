@@ -174,6 +174,24 @@ internal static class Program
 
         if (args.Length == 0 || Has("--gui") || Has("--panel"))
         {
+            // One GUI at a time: a second launch (e.g. Start menu while the app sits next to the clock)
+            // brings the running window back instead of opening another one.
+            using var guiMutex = new Mutex(initiallyOwned: true, "Local\\AutoCamBrightness_Gui", out bool isFirstGui);
+            if (!isFirstGui)
+            {
+                try
+                {
+                    NativeMethods.AllowSetForegroundWindow(-1); // ASFW_ANY
+                    using var showSignal = EventWaitHandle.OpenExisting(GuiForm.ShowSignalName);
+                    showSignal.Set();
+                }
+                catch
+                {
+                    // Running instance is starting up or closing; nothing else to do
+                }
+                return 0;
+            }
+
             System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
             System.Windows.Forms.Application.EnableVisualStyles();
             System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
@@ -730,7 +748,31 @@ internal static class Program
             var reloaded = JsonSerializer.Deserialize<AppConfig>(migratedJson);
             if (reloaded is null) return false;
 
-            return backupPreserved &&
+            // Version 2 -> 3: only an uncalibrated (legacy) lux fit is replaced; curve and exposure stay as they are
+            const string v2Legacy = """
+                { "MeasurementScaleVersion": 2, "FixedExposureLog2Sec": -4, "LuxCalibrationScaleK": 15.427, "LuxCalibrationGamma": 0.2936,
+                  "SensorCurve": [ { "SensorY": 0.0, "Brightness": 5 }, { "SensorY": 33.0, "Brightness": 55 }, { "SensorY": 150.0, "Brightness": 100 } ] }
+                """;
+            var v2a = JsonSerializer.Deserialize<AppConfig>(v2Legacy);
+            if (v2a is null || !v2a.TryMigrateFromOldScale(v2Legacy, Path.Combine(tempDir, "v2a.json"), tempDir, null)) return false;
+            bool v2LegacyOk =
+                Math.Abs(v2a.LuxCalibrationScaleK - AppConfig.DefaultLuxScaleK) < 0.0001 &&
+                Math.Abs(v2a.LuxCalibrationGamma - AppConfig.DefaultLuxGamma) < 0.0001 &&
+                v2a.FixedExposureLog2Sec == -4 &&
+                v2a.SensorCurve.Any(pt => Math.Abs(pt.SensorY - 33.0) < 0.01 && pt.Brightness == 55);
+
+            const string v2Custom = """
+                { "MeasurementScaleVersion": 2, "LuxCalibrationScaleK": 7.5, "LuxCalibrationGamma": 0.6 }
+                """;
+            var v2b = JsonSerializer.Deserialize<AppConfig>(v2Custom);
+            if (v2b is null || !v2b.TryMigrateFromOldScale(v2Custom, Path.Combine(tempDir, "v2b.json"), tempDir, null)) return false;
+            bool v2CustomKept =
+                Math.Abs(v2b.LuxCalibrationScaleK - 7.5) < 0.0001 &&
+                Math.Abs(v2b.LuxCalibrationGamma - 0.6) < 0.0001 &&
+                v2b.MeasurementScaleVersion == AppConfig.CurrentMeasurementScaleVersion;
+
+            return backupPreserved && v2LegacyOk && v2CustomKept &&
+                Math.Abs(reloaded.LuxCalibrationScaleK - AppConfig.DefaultLuxScaleK) < 0.0001 &&
                 reloaded.MeasurementScaleVersion == AppConfig.CurrentMeasurementScaleVersion &&
                 reloaded.FixedExposureLog2Sec == -3 &&
                 reloaded.LowLightExtensionEnabled &&

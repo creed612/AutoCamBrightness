@@ -51,7 +51,9 @@ internal class RoundedCard : Panel
         bool drawTopSeparator = false,
         bool fullWidthSeparator = false)
     {
-        g.SmoothingMode = SmoothingMode.AntiAlias;
+        // Rectangle fills and the 1 px separator must be pixel-exact: with anti-aliasing the first pixel
+        // row/column only gets 50% coverage and the uninitialized (black) buffer shows through as dark lines.
+        g.SmoothingMode = SmoothingMode.None;
         var p = Theme.Current;
 
         RoundedCard? card = null;
@@ -70,6 +72,7 @@ internal class RoundedCard : Panel
         {
             using var fallbackBg = new SolidBrush(fillBg);
             g.FillRectangle(fallbackBg, child.ClientRectangle);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
             return;
         }
 
@@ -97,15 +100,17 @@ internal class RoundedCard : Panel
 
         if (drawTopSeparator)
         {
-            float sepLeft = fullWidthSeparator
-                ? 0f
-                : Math.Max(0f, Theme.Sf(card, card.SeparatorLeftInset) - offsetX);
-            using var sepPen = new Pen(p.Separator, 1f);
-            g.DrawLine(sepPen, sepLeft, 0f, child.Width, 0f);
+            int sepLeft = fullWidthSeparator
+                ? 0
+                : Math.Max(0, (int)Math.Round(Theme.Sf(card, card.SeparatorLeftInset)) - offsetX);
+            using var sepBrush = new SolidBrush(p.Separator);
+            g.FillRectangle(sepBrush, sepLeft, 0, Math.Max(0, child.Width - sepLeft), 1);
         }
 
         g.Clip = oldClip;
 
+        // Smooth outline (and anti-aliased rounded corners) on top
+        g.SmoothingMode = SmoothingMode.AntiAlias;
         using var borderPen = new Pen(p.CardBorder, 1f);
         g.DrawPath(borderPen, cardPath);
     }

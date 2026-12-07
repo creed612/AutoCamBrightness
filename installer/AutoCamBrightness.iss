@@ -98,12 +98,46 @@ begin
   end;
 end;
 
+const
+  EVENT_MODIFY_STATE = $0002;
+
+function OpenEvent(dwDesiredAccess: Cardinal; bInheritHandle: Boolean; lpName: String): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(hEvent: THandle): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+{ Closing the window only hides the app next to the clock; this event makes a running GUI really exit. }
+procedure SignalAppExit();
+var
+  H: THandle;
+begin
+  H := OpenEvent(EVENT_MODIFY_STATE, False, 'Local\AutoCamBrightness_GuiExit');
+  if H <> 0 then
+  begin
+    SetEvent(H);
+    CloseHandle(H);
+  end;
+end;
+
 procedure CloseRunningApp();
 var
   TaskKillPath: String;
   ResultCode: Integer;
   Attempts: Integer;
 begin
+  if not IsAppRunning() then
+    Exit;
+
+  { Newer versions exit cleanly on this signal (tray icon removed); older ones fall through to taskkill }
+  SignalAppExit();
+  Attempts := 0;
+  while IsAppRunning() and (Attempts < 15) do
+  begin
+    Sleep(200);
+    Attempts := Attempts + 1;
+  end;
   if not IsAppRunning() then
     Exit;
 

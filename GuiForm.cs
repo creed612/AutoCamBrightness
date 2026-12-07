@@ -38,6 +38,17 @@ internal sealed class GuiForm : Form
     private ToolStripSeparator? _traySeparator;
     private ToolStripMenuItem? _trayExitItem;
     private string _lastTrayText = "";
+    private bool _exitRequested;
+    private bool _trayHintShown;
+    private EventWaitHandle? _showSignal;
+    private RegisteredWaitHandle? _showSignalWait;
+    private EventWaitHandle? _exitSignal;
+    private RegisteredWaitHandle? _exitSignalWait;
+
+    // Name of the event a second GUI launch sets to bring this window back (see Program GUI branch).
+    internal const string ShowSignalName = @"Local\AutoCamBrightness_GuiShow";
+    // Set by the installer/uninstaller so the app really exits (closing the window only hides it to the tray).
+    internal const string ExitSignalName = @"Local\AutoCamBrightness_GuiExit";
 
     public GuiForm(AppConfig config)
     {
@@ -107,6 +118,7 @@ internal sealed class GuiForm : Form
         Shown += OnFormFirstShown;
 
         InitializeTrayIcon();
+        InitializeShowSignal();
         ApplyTheme();
         ApplyLocalization();
         UpdateHeaderBadge();
@@ -393,8 +405,8 @@ internal sealed class GuiForm : Form
                 _config.Save();
 
                 string promptMsg = I18n.T(
-                    "Would you like to enable automatic brightness adjustment at Windows startup and when waking from sleep/hibernate?\n\n(No background process stays running — you can remove this anytime with one click.)",
-                    "Windows açıldığında ve uyku / hazırda bekleme modundan uyandığında ekran parlaklığının otomatik ayarlanmasını etkinleştirmek ister misiniz?\n\n(Arka planda sürekli çalışan bir süreç kalmaz — istediğiniz an tek tıkla kaldırabilirsiniz.)");
+                    "Would you like to enable automatic brightness adjustment at Windows startup and when waking from sleep/hibernate?\n\n(Measuring is done by Windows scheduled tasks; you do not need to keep the app open. You can remove this anytime with one click.)",
+                    "Windows açıldığında ve uyku / hazırda bekleme modundan uyandığında ekran parlaklığının otomatik ayarlanmasını etkinleştirmek ister misiniz?\n\n(Ölçümü Windows zamanlanmış görevleri yapar; uygulamayı açık tutmanız gerekmez. İstediğiniz an tek tıkla kaldırabilirsiniz.)");
                 string promptTitle = I18n.T("Enable Automatic Startup & Wake?", "Otomatik Başlatma Etkinleştirilsin mi?");
 
                 var answer = MessageBox.Show(
@@ -547,13 +559,7 @@ internal sealed class GuiForm : Form
         {
             if (!IsDisposed)
             {
-                BeginInvoke(() =>
-                {
-                    if (!IsDisposed)
-                    {
-                        Close();
-                    }
-                });
+                BeginInvoke(ExitApplication);
             }
         };
 
@@ -669,6 +675,7 @@ internal sealed class GuiForm : Form
         }
         BringToFront();
         Activate();
+        NativeMethods.SetForegroundWindow(Handle);
     }
 
     private void HideAndDisposeTrayIcon()
@@ -679,6 +686,88 @@ internal sealed class GuiForm : Form
             _trayIcon.ContextMenuStrip = null;
             _trayIcon.Dispose();
             _trayIcon = null;
+        }
+    }
+
+    private void ExitApplication()
+    {
+        if (IsDisposed) return;
+        _exitRequested = true;
+        Close();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // Window X / Alt+F4 / taskbar close: keep running next to the clock.
+        // Tray "Exit", Windows shutdown/logoff and Task Manager really close.
+        if (!_exitRequested && e.CloseReason == CloseReason.UserClosing && _trayIcon is not null)
+        {
+            e.Cancel = true;
+            Hide();
+            ShowTrayHintOnce();
+            return;
+        }
+        base.OnFormClosing(e);
+    }
+
+    private void ShowTrayHintOnce()
+    {
+        if (_trayHintShown || _trayIcon is null) return;
+        _trayHintShown = true;
+        try
+        {
+            _trayIcon.ShowBalloonTip(
+                4000,
+                "AutoCamBrightness",
+                I18n.T(
+                    "AutoCamBrightness keeps running next to the clock. To close it completely, right-click the icon and choose Exit.",
+                    "AutoCamBrightness saatin yanında çalışmaya devam ediyor. Tamamen kapatmak için simgeye sağ tıklayıp Çıkış'ı seçin."),
+                ToolTipIcon.Info);
+        }
+        catch
+        {
+            // Balloon is only a hint
+        }
+    }
+
+    private void InitializeShowSignal()
+    {
+        (_showSignal, _showSignalWait) = ListenForSignal(ShowSignalName, RestoreAndActivate);
+        (_exitSignal, _exitSignalWait) = ListenForSignal(ExitSignalName, ExitApplication);
+    }
+
+    private (EventWaitHandle?, RegisteredWaitHandle?) ListenForSignal(string name, Action onSignal)
+    {
+        try
+        {
+            var signal = new EventWaitHandle(false, EventResetMode.AutoReset, name);
+            var wait = ThreadPool.RegisterWaitForSingleObject(
+                signal,
+                (_, _) =>
+                {
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke(onSignal);
+                        }
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                },
+                null,
+                Timeout.Infinite,
+                executeOnlyOnce: false);
+            return (signal, wait);
+        }
+        catch
+        {
+            // Not fatal: a second launch / the installer then falls back to other means
+            return (null, null);
         }
     }
 
@@ -693,6 +782,14 @@ internal sealed class GuiForm : Form
         if (disposing)
         {
             Theme.ThemeChanged -= OnThemeChanged;
+            _showSignalWait?.Unregister(null);
+            _showSignalWait = null;
+            _showSignal?.Dispose();
+            _showSignal = null;
+            _exitSignalWait?.Unregister(null);
+            _exitSignalWait = null;
+            _exitSignal?.Dispose();
+            _exitSignal = null;
             HideAndDisposeTrayIcon();
             if (_trayMenu is not null)
             {
@@ -915,4 +1012,13 @@ internal sealed class GuiForm : Form
             }
         }
     }
+}
+
+internal static partial class NativeMethods
+{
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    internal static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    internal static extern bool AllowSetForegroundWindow(int dwProcessId);
 }

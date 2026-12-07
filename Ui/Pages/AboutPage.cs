@@ -104,10 +104,10 @@ internal sealed class AboutPage : UserControl
             "Webcam tabanlı akıllı parlaklık aracı · .NET 10 WinForms");
 
         _rowModel.Title = I18n.T("Execution model", "Çalışma modeli");
-        _rowModel.ValueText = I18n.T("Trigger-based (0 MB idle)", "Tetikleme bazlı (0 MB bekleme)");
+        _rowModel.ValueText = I18n.T("Scheduled tasks measure", "Ölçümü zamanlanmış görevler yapar");
 
         _rowNoBg.Title = I18n.T("Background process", "Arka plan süreci");
-        _rowNoBg.ValueText = I18n.T("None — exits after adjusting", "Arka plan süreci yok");
+        _rowNoBg.ValueText = I18n.T("Only while open or by the clock", "Yalnız pencere açıkken veya saatin yanında");
 
         _rowHotkey.Title = I18n.T("Instant measurement hotkey", "Anlık ölçüm kısayolu");
         _rowFolder.Title = I18n.T("Configuration folder", "Yapılandırma klasörü");

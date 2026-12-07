@@ -56,8 +56,8 @@ internal sealed class SidebarNav : Control
             new(AppPage.Advanced, I18n.T("Advanced", "Gelişmiş")),
             new(AppPage.About, I18n.T("About", "Hakkında"))
         ];
-        _footerLine1 = I18n.T("No background process", "Arka plan süreci yok");
-        _footerLine2 = I18n.T("Trigger-based · 0 MB", "Tetikleme bazlı · 0 MB");
+        _footerLine1 = I18n.T("Stays by the clock when closed", "Kapatınca saatin yanında kalır");
+        _footerLine2 = I18n.T("Measuring: scheduled tasks", "Ölçüm: zamanlanmış görev");
         Invalidate();
     }
 
