@@ -231,6 +231,18 @@ internal sealed class ThemedSelect : Control
             base.OnRenderItemText(e);
         }
 
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            var p = Theme.Current;
+            using (var bg = new SolidBrush(p.CardBg))
+            {
+                e.Graphics.FillRectangle(bg, 0, 0, e.Item.Width, e.Item.Height);
+            }
+            int y = e.Item.Height / 2;
+            using var pen = new Pen(p.Separator, 1f);
+            e.Graphics.DrawLine(pen, 8, y, e.Item.Width - 8, y);
+        }
+
         protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
         {
             using var pen = new Pen(Theme.Current.Separator, 1f);

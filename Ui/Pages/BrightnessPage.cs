@@ -42,16 +42,9 @@ internal sealed class BrightnessPage : UserControl
     private readonly SecondaryButton _btnLike;
     private readonly Label _lblLikeHint;
 
-    private static readonly int[] PeriodicIntervalPresets = [2, 5, 10, 15, 30, 60];
-
     private readonly RoundedCard _togglesCard;
     private readonly IosSettingRow _rowAutoWake;
     private readonly IosToggle _tglAutoWake;
-    private readonly IosSettingRow _rowPeriodic;
-    private readonly PeriodicRowAccessory _periodicAccessory;
-    private readonly ThemedSelect _cmbPeriodicInterval;
-    private readonly IosToggle _tglPeriodic;
-    private readonly List<int> _periodicIntervalOptions = [];
 
     private readonly RoundedCard _prefsCard;
     private readonly Label _lblPrefsTitle;
@@ -78,14 +71,13 @@ internal sealed class BrightnessPage : UserControl
     private bool _hasErrorHint;
 
     public int? CurrentDisplayBrightness => _pill.HasValue ? _pill.Value : null;
+    public bool IsMeasuring => _isMeasuring;
 
     public event Action<int?>? DisplayedBrightnessChanged;
     public event Action<LightMeasurement>? MeasurementCompleted;
     public event Action? CalibrationOrBoundsChanged;
     public event Action? DefaultsRestored;
     public event Func<bool, Task>? StartupWakeToggleRequested;
-    public event Func<bool, Task>? PeriodicToggleRequested;
-    public event Func<Task>? PeriodicSettingsChanged;
 
     public BrightnessPage(AppConfig config, BrightnessPreview preview)
     {
@@ -161,39 +153,17 @@ internal sealed class BrightnessPage : UserControl
         _lblLikeHint = new Label { TextAlign = ContentAlignment.MiddleCenter };
 
         // Right 3: Toggles card
-        _togglesCard = new RoundedCard { DrawRowSeparators = true };
+        _togglesCard = new RoundedCard();
         _tglAutoWake = new IosToggle();
-        _cmbPeriodicInterval = new ThemedSelect();
-        _tglPeriodic = new IosToggle();
-        _periodicAccessory = new PeriodicRowAccessory(_cmbPeriodicInterval, _tglPeriodic);
         _rowAutoWake = new IosSettingRow(_tglAutoWake);
-        _rowPeriodic = new IosSettingRow(_periodicAccessory);
 
         _tglAutoWake.CheckedChanged += async (_, _) =>
         {
             if (_suppressEvents || StartupWakeToggleRequested is null) return;
             await StartupWakeToggleRequested(_tglAutoWake.Checked);
         };
-        _tglPeriodic.CheckedChanged += async (_, _) =>
-        {
-            if (_suppressEvents || PeriodicToggleRequested is null) return;
-            await PeriodicToggleRequested(_tglPeriodic.Checked);
-        };
-        _cmbPeriodicInterval.SelectedIndexChanged += async (_, _) =>
-        {
-            if (_suppressEvents) return;
-            int idx = _cmbPeriodicInterval.SelectedIndex;
-            if (idx < 0 || idx >= _periodicIntervalOptions.Count) return;
-            _config.PeriodicIntervalMinutes = _periodicIntervalOptions[idx];
-            _config.Save();
-            if (PeriodicSettingsChanged is not null)
-            {
-                await PeriodicSettingsChanged();
-            }
-        };
 
         _togglesCard.Controls.Add(_rowAutoWake);
-        _togglesCard.Controls.Add(_rowPeriodic);
 
         // Right 4: Brightness preferences card ("Parlaklık tercihleri")
         _prefsCard = new RoundedCard();
@@ -386,10 +356,8 @@ internal sealed class BrightnessPage : UserControl
         int hintH = Math.Max(S(20), _lblLikeHint.PreferredHeight + S(2));
 
         _tglAutoWake.UpdateScaledSize();
-        _periodicAccessory.UpdateScaledSize();
         _rowAutoWake.UpdateRecommendedHeight();
-        _rowPeriodic.UpdateRecommendedHeight();
-        int togglesH = _rowAutoWake.Height + _rowPeriodic.Height + 2;
+        int togglesH = _rowAutoWake.Height + 2;
 
         int prefsTitleH = Math.Max(S(22), _lblPrefsTitle.PreferredHeight + S(2));
         int prefsHeaderH = S(14) + prefsTitleH + S(8);
@@ -467,7 +435,6 @@ internal sealed class BrightnessPage : UserControl
 
         _togglesCard.Bounds = new Rectangle(rightX, y, rightW, togglesH);
         _rowAutoWake.Bounds = new Rectangle(1, 1, rightW - 2, _rowAutoWake.Height);
-        _rowPeriodic.Bounds = new Rectangle(1, 1 + _rowAutoWake.Height, rightW - 2, _rowPeriodic.Height);
         y += togglesH + gap12;
 
         _prefsCard.Bounds = new Rectangle(rightX, y, rightW, prefsH);
@@ -596,13 +563,6 @@ internal sealed class BrightnessPage : UserControl
         _rowAutoWake.Subtitle = I18n.T(
             "Runs once when you log in or wake the PC",
             "Açılışta ve uykudan uyanınca tek seferlik ayarlar");
-        _rowPeriodic.Title = I18n.T(
-            "Re-measure periodically",
-            "Belirli aralıkla yeniden ölç");
-        _rowPeriodic.Subtitle = I18n.T(
-            "Checks light on a schedule (no background service)",
-            "Zamanlamayla ışığı kontrol eder (arka plan süreci yok)");
-        SyncPeriodicIntervalSelect();
 
         _lblPrefsTitle.Text = I18n.T("Brightness preferences", "Parlaklık tercihleri");
         _previewChip.Text = I18n.T("Preview", "Önizleme");
@@ -622,50 +582,16 @@ internal sealed class BrightnessPage : UserControl
         LayoutPage();
     }
 
-    public void SyncToggles(bool startupWakeOn, bool periodicOn)
+    public void SyncToggles(bool startupWakeOn)
     {
         _suppressEvents = true;
         try
         {
             _tglAutoWake.SetChecked(startupWakeOn, animate: IsHandleCreated, raiseEvent: false);
-            _tglPeriodic.SetChecked(periodicOn, animate: IsHandleCreated, raiseEvent: false);
-            SyncPeriodicIntervalSelect();
         }
         finally
         {
             _suppressEvents = false;
-        }
-        _periodicAccessory.UpdateScaledSize();
-    }
-
-    private void SyncPeriodicIntervalSelect()
-    {
-        int current = Math.Clamp(_config.PeriodicIntervalMinutes, 1, 240);
-        var values = new List<int>(PeriodicIntervalPresets.Length + 1);
-        values.AddRange(PeriodicIntervalPresets);
-        if (!values.Contains(current))
-        {
-            values.Add(current);
-            values.Sort();
-        }
-
-        _periodicIntervalOptions.Clear();
-        _periodicIntervalOptions.AddRange(values);
-
-        int selectedIndex = values.IndexOf(current);
-        string[] labels = values
-            .Select(m => I18n.T($"{m} min", $"{m} dk"))
-            .ToArray();
-
-        bool prev = _suppressEvents;
-        _suppressEvents = true;
-        try
-        {
-            _cmbPeriodicInterval.SetItems(labels, selectedIndex);
-        }
-        finally
-        {
-            _suppressEvents = prev;
         }
     }
 
@@ -927,7 +853,7 @@ internal sealed class BrightnessPage : UserControl
         return (ok, m, false, camErr);
     }
 
-    private async Task MeasureAndApplyAsync()
+    public async Task MeasureAndApplyAsync()
     {
         if (_isMeasuring) return;
         _isMeasuring = true;
@@ -1249,56 +1175,6 @@ internal sealed class BrightnessPage : UserControl
             {
                 GraphicsExtensions.DrawSunGlyph(g, glyphBox, p.AmbientDayFg, stroke, filledCenter: false);
             }
-        }
-    }
-
-    private sealed class PeriodicRowAccessory : Control
-    {
-        private readonly ThemedSelect _select;
-        private readonly IosToggle _toggle;
-
-        public PeriodicRowAccessory(ThemedSelect select, IosToggle toggle)
-        {
-            _select = select;
-            _toggle = toggle;
-            SetStyle(
-                ControlStyles.AllPaintingInWmPaint |
-                ControlStyles.UserPaint |
-                ControlStyles.OptimizedDoubleBuffer |
-                ControlStyles.SupportsTransparentBackColor,
-                true);
-            BackColor = Color.Transparent;
-            Controls.Add(_select);
-            Controls.Add(_toggle);
-            UpdateScaledSize();
-        }
-
-        public void UpdateScaledSize()
-        {
-            _toggle.UpdateScaledSize();
-            int S(int px) => Theme.S(this, px);
-            int gap = S(8);
-            int selectH = _toggle.Height;
-            int textW = 0;
-            if (!string.IsNullOrEmpty(_select.SelectedItem))
-            {
-                using var font = Theme.Bold(9f);
-                textW = TextRenderer.MeasureText(_select.SelectedItem, font).Width;
-            }
-            int selectW = Math.Clamp(textW + S(32), S(74), S(96));
-            _select.Size = new Size(selectW, selectH);
-
-            int totalW = selectW + gap + _toggle.Width;
-            int totalH = Math.Max(selectH, _toggle.Height);
-            Size = new Size(totalW, totalH);
-            _select.Location = new Point(0, (totalH - selectH) / 2);
-            _toggle.Location = new Point(selectW + gap, (totalH - _toggle.Height) / 2);
-        }
-
-        protected override void OnPaintBackground(PaintEventArgs e)
-        {
-            using var bg = new SolidBrush(Theme.Current.CardBg);
-            e.Graphics.FillRectangle(bg, ClientRectangle);
         }
     }
 }

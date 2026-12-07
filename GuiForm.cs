@@ -31,6 +31,13 @@ internal sealed class GuiForm : Form
     private bool _periodicTaskActive;
     private readonly SemaphoreSlim _taskOpLock = new(1, 1);
     private readonly Icon? _appIcon;
+    private NotifyIcon? _trayIcon;
+    private ContextMenuStrip? _trayMenu;
+    private ToolStripMenuItem? _trayAdjustItem;
+    private ToolStripMenuItem? _trayOpenItem;
+    private ToolStripSeparator? _traySeparator;
+    private ToolStripMenuItem? _trayExitItem;
+    private string _lastTrayText = "";
 
     public GuiForm(AppConfig config)
     {
@@ -99,6 +106,7 @@ internal sealed class GuiForm : Form
         };
         Shown += OnFormFirstShown;
 
+        InitializeTrayIcon();
         ApplyTheme();
         ApplyLocalization();
         UpdateHeaderBadge();
@@ -143,6 +151,7 @@ internal sealed class GuiForm : Form
         _brightnessPage.DisplayedBrightnessChanged += _ =>
         {
             if (_activePage == AppPage.Brightness) UpdateHeaderBadge();
+            UpdateTrayTooltip();
         };
 
         _brightnessPage.MeasurementCompleted += m =>
@@ -171,8 +180,6 @@ internal sealed class GuiForm : Form
         _brightnessPage.StartupWakeToggleRequested += SetStartupWakeAsync;
         _schedulePage.StartupWakeToggleRequested += SetStartupWakeAsync;
 
-        _brightnessPage.PeriodicToggleRequested += SetPeriodicAsync;
-        _brightnessPage.PeriodicSettingsChanged += ApplyPeriodicSettingsAsync;
         _schedulePage.PeriodicToggleRequested += SetPeriodicAsync;
         _schedulePage.PeriodicSettingsChanged += ApplyPeriodicSettingsAsync;
 
@@ -196,7 +203,7 @@ internal sealed class GuiForm : Form
 
         if (page == AppPage.Brightness)
         {
-            _brightnessPage.SyncToggles(_startupWakeActive, _config.PeriodicEnabled);
+            _brightnessPage.SyncToggles(_startupWakeActive);
         }
         else if (page == AppPage.Calibration)
         {
@@ -251,6 +258,7 @@ internal sealed class GuiForm : Form
         _schedulePage.ApplyTheme();
         _advancedPage.ApplyTheme();
         _aboutPage.ApplyTheme();
+        ApplyTrayTheme();
     }
 
     private void ApplyLocalization()
@@ -264,11 +272,13 @@ internal sealed class GuiForm : Form
         UpdatePaneTitle();
 
         _brightnessPage.ApplyLocalization();
-        _brightnessPage.SyncToggles(_startupWakeActive, _config.PeriodicEnabled);
+        _brightnessPage.SyncToggles(_startupWakeActive);
         _calibrationPage.ApplyLocalization();
         _schedulePage.ApplyLocalization();
         _advancedPage.ApplyLocalization();
         _aboutPage.ApplyLocalization();
+        ApplyTrayLocalization();
+        UpdateTrayTooltip();
         UpdateHeaderBadge();
     }
 
@@ -311,6 +321,11 @@ internal sealed class GuiForm : Form
 
     private async void OnFormFirstShown(object? sender, EventArgs e)
     {
+        if (_trayIcon is not null && !IsDisposed)
+        {
+            UpdateTrayTooltip();
+            _trayIcon.Visible = true;
+        }
         _brightnessPage.ResetScroll();
         try
         {
@@ -341,7 +356,7 @@ internal sealed class GuiForm : Form
 
             _startupWakeActive = st.mainExists;
             _periodicTaskActive = st.perExists;
-            _brightnessPage.SyncToggles(_startupWakeActive, _config.PeriodicEnabled);
+            _brightnessPage.SyncToggles(_startupWakeActive);
             _schedulePage.SyncTaskStatus(_startupWakeActive, _periodicTaskActive);
             if (_activePage == AppPage.Brightness) _brightnessPage.ResetScroll();
             UpdateHeaderBadge();
@@ -366,7 +381,7 @@ internal sealed class GuiForm : Form
                         "Auto-updated scheduled task path to match executable location.",
                         "Uygulama taşındığı için otomatik görev yolu güncellendi.")
                     : heal.err;
-                _brightnessPage.SyncToggles(_startupWakeActive, _config.PeriodicEnabled);
+                _brightnessPage.SyncToggles(_startupWakeActive);
                 _schedulePage.SyncTaskStatus(_startupWakeActive, _periodicTaskActive, feedback, !heal.okMain);
                 UpdateHeaderBadge();
                 return;
@@ -438,7 +453,7 @@ internal sealed class GuiForm : Form
                 ? I18n.T("Automatic schedule updated.", "Otomatik zamanlama güncellendi.")
                 : I18n.T($"Task error: {res.err}", $"Görev hatası: {res.err}");
 
-            _brightnessPage.SyncToggles(_startupWakeActive, _config.PeriodicEnabled);
+            _brightnessPage.SyncToggles(_startupWakeActive);
             _schedulePage.SyncTaskStatus(_startupWakeActive, _periodicTaskActive, feedback, !res.ok);
             UpdateHeaderBadge();
         }
@@ -476,7 +491,7 @@ internal sealed class GuiForm : Form
                 ? I18n.T("Periodic schedule updated.", "Periyodik zamanlama güncellendi.")
                 : I18n.T($"Schedule update error: {res.err}", $"Zamanlama güncelleme hatası: {res.err}");
 
-            _brightnessPage.SyncToggles(_startupWakeActive, _config.PeriodicEnabled);
+            _brightnessPage.SyncToggles(_startupWakeActive);
             _schedulePage.SyncTaskStatus(_startupWakeActive, _periodicTaskActive, feedback, !res.ok);
             UpdateHeaderBadge();
         }
@@ -509,11 +524,185 @@ internal sealed class GuiForm : Form
         return null;
     }
 
+    private void InitializeTrayIcon()
+    {
+        if (_appIcon is null) return;
+
+        _trayAdjustItem = new ToolStripMenuItem();
+        _trayAdjustItem.Click += async (_, _) =>
+        {
+            if (!IsDisposed)
+            {
+                await _brightnessPage.MeasureAndApplyAsync();
+            }
+        };
+
+        _trayOpenItem = new ToolStripMenuItem();
+        _trayOpenItem.Click += (_, _) => RestoreAndActivate();
+
+        _traySeparator = new ToolStripSeparator();
+
+        _trayExitItem = new ToolStripMenuItem();
+        _trayExitItem.Click += (_, _) =>
+        {
+            if (!IsDisposed)
+            {
+                BeginInvoke(() =>
+                {
+                    if (!IsDisposed)
+                    {
+                        Close();
+                    }
+                });
+            }
+        };
+
+        _trayMenu = new ContextMenuStrip
+        {
+            Renderer = new ThemedSelect.ThemedMenuRenderer(),
+            ShowImageMargin = false,
+            Font = Theme.Font(9.25f)
+        };
+        _trayMenu.Items.AddRange([
+            _trayAdjustItem,
+            _trayOpenItem,
+            _traySeparator,
+            _trayExitItem
+        ]);
+        _trayMenu.Opening += (_, _) =>
+        {
+            ApplyTrayTheme();
+            ApplyTrayLocalization();
+            if (_trayAdjustItem is not null)
+            {
+                _trayAdjustItem.Enabled = !_brightnessPage.IsMeasuring;
+            }
+        };
+
+        _trayIcon = new NotifyIcon
+        {
+            Icon = _appIcon,
+            ContextMenuStrip = _trayMenu,
+            Visible = false
+        };
+        _trayIcon.MouseClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                RestoreAndActivate();
+            }
+        };
+        _trayIcon.MouseDoubleClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                RestoreAndActivate();
+            }
+        };
+    }
+
+    private void ApplyTrayTheme()
+    {
+        if (_trayMenu is null) return;
+        var p = Theme.Current;
+        _trayMenu.BackColor = p.CardBg;
+        _trayMenu.ForeColor = p.TextPrimary;
+
+        ToolStripMenuItem?[] items = [_trayAdjustItem, _trayOpenItem, _trayExitItem];
+        foreach (var item in items)
+        {
+            if (item is null) continue;
+            item.BackColor = p.CardBg;
+            item.ForeColor = p.TextPrimary;
+        }
+    }
+
+    private void ApplyTrayLocalization()
+    {
+        if (_trayAdjustItem is not null)
+        {
+            _trayAdjustItem.Text = I18n.T("Adjust now", "Şimdi Ayarla");
+        }
+        if (_trayOpenItem is not null)
+        {
+            _trayOpenItem.Text = I18n.T("Open", "Aç");
+        }
+        if (_trayExitItem is not null)
+        {
+            _trayExitItem.Text = I18n.T("Exit", "Çıkış");
+        }
+    }
+
+    private void UpdateTrayTooltip()
+    {
+        if (_trayIcon is null || IsDisposed) return;
+
+        int? curBr = _brightnessPage.CurrentDisplayBrightness;
+        string text = curBr.HasValue
+            ? (I18n.IsTr
+                ? $"AutoCamBrightness — %{curBr.Value}"
+                : $"AutoCamBrightness — {curBr.Value}%")
+            : "AutoCamBrightness";
+
+        if (text.Length >= 63)
+        {
+            text = text[..62];
+        }
+
+        if (!string.Equals(_lastTrayText, text, StringComparison.Ordinal))
+        {
+            _lastTrayText = text;
+            _trayIcon.Text = text;
+        }
+    }
+
+    private void RestoreAndActivate()
+    {
+        if (IsDisposed) return;
+        if (!Visible)
+        {
+            Show();
+        }
+        if (WindowState == FormWindowState.Minimized)
+        {
+            WindowState = FormWindowState.Normal;
+        }
+        BringToFront();
+        Activate();
+    }
+
+    private void HideAndDisposeTrayIcon()
+    {
+        if (_trayIcon is not null)
+        {
+            _trayIcon.Visible = false;
+            _trayIcon.ContextMenuStrip = null;
+            _trayIcon.Dispose();
+            _trayIcon = null;
+        }
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        HideAndDisposeTrayIcon();
+        base.OnFormClosed(e);
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
             Theme.ThemeChanged -= OnThemeChanged;
+            HideAndDisposeTrayIcon();
+            if (_trayMenu is not null)
+            {
+                _trayMenu.Dispose();
+                _trayMenu = null;
+                _trayAdjustItem = null;
+                _trayOpenItem = null;
+                _traySeparator = null;
+                _trayExitItem = null;
+            }
             _taskOpLock.Dispose();
             _brightnessPreview.Dispose();
             _appIcon?.Dispose();
