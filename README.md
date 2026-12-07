@@ -88,7 +88,9 @@ Key transition & hysteresis options in `config.json`:
 | `PeriodicMinChangePercent` | `5` | `1–30` % | Periodic hysteresis threshold: `--periodic` only changes brightness when `|target - current| >= max(MinChangeThreshold, PeriodicMinChangePercent)` |
 
 ### License
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). See the [Privacy Policy](PRIVACY.md): camera frames are never saved or transmitted, and the app has no network access.
+
+Microsoft Store (MSIX) packaging files live in [`packaging/`](packaging) (`build-msix.ps1`).
 
 ---
 
@@ -154,4 +156,4 @@ Arka planda sürekli çalışan, görev çubuğunda veya sistem tepsisinde (tray
 | `PeriodicMinChangePercent` | `5` | `1–30` % | Periyodik histerezis eşiği: `--periodic` yalnızca `|hedef - mevcut| >= max(MinChangeThreshold, PeriodicMinChangePercent)` olduğunda parlaklığı değiştirir |
 
 ### Lisans
-[MIT Lisansı](LICENSE) altında sunulmuştur.
+[MIT Lisansı](LICENSE) altında sunulmuştur. [Gizlilik Politikası](PRIVACY.md): kamera görüntüleri asla kaydedilmez veya gönderilmez, uygulama internete bağlanmaz.

@@ -142,6 +142,7 @@ public sealed class AppConfig
         DefaultIgnoreCondition = JsonIgnoreCondition.Never
     };
 
+    // Folder of the running exe: legacy config location, migrated once into DataDirectory (LocalAppData).
     public static string AppDirectory =>
         Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
 
