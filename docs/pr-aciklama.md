@@ -6,6 +6,7 @@ Selam! Uygulamayı ASUS ROG Strix G16'mda bir süre kullandım ve geliştirdim. 
 - Aynı ışıkta ölçüm bazen çok farklı çıkıyordu (ör. 180 → 2130 lux). Artık birkaç kare alınıp ortanca değer kullanılıyor ve pozlamanın oturması bekleniyor. Sabit ışıkta 12 ölçümün 12'si tutarlı.
 - Bu kamerada -5 pozlama loş ve karanlık ortamda hep 0 okuyordu. Taban pozlama -3 yapıldı, çok karanlıkta bir kez -2 ile ölçülüyor (-1 bu sürücüde -2'den daha koyu çıkıyor, kullanılmıyor). Görüntü beyaza patlarsa otomatik olarak kısa pozlamaya geçiyor.
 - Lamba doğrudan kameraya bakınca odanın aydınlık sanılması engellendi.
+- Lux tahmini telefondaki lux ölçerle kalibre edildi (23 / 224 / 310 lux, yaklaşık ±%10).
 - Ölçümlerin hepsi `docs/olcumler/` içinde.
 
 ### Sağlamlık
@@ -17,7 +18,7 @@ Selam! Uygulamayı ASUS ROG Strix G16'mda bir süre kullandım ve geliştirdim. 
 - Sade ana ekran: Şimdi Ayarla, "Bu parlaklığı beğendim", Karanlıkta / Aydınlıkta / Duyarlılık sürgüleri (canlı önizlemeli).
 - Elle parlaklık değiştirince "Bunu hatırlayayım mı?" bildirimi çıkıyor ve eğri öğreniliyor.
 - Kalibrasyon grafiğindeki noktalar sürüklenebiliyor; çift tıkla ekleme, sağ tıkla silme, Ctrl+Z ile geri alma var.
-- Uygulama açıkken saatin yanında simgesi var (tıkla: pencereyi aç; sağ tık: Şimdi Ayarla / Aç / Çıkış). Pencere kapanınca simge de gidiyor, arka plan süreci yok.
+- Pencereyi X ile kapatınca uygulama saatin yanında kalıyor (tıkla: pencereyi aç; sağ tık: Şimdi Ayarla / Aç / Çıkış). Çıkış deyince tamamen kapanıyor. İkinci açılış yeni pencere açmıyor, mevcut pencereyi getiriyor. Ölçümü yine zamanlanmış görevler yapıyor.
 
 ### Kurulum
 - Inno Setup ile tek dosyalık kurulum (`build-setup.ps1`). .NET ve yönetici izni gerektirmiyor.
