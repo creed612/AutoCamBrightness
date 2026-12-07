@@ -17,7 +17,7 @@ Selam! Uygulamayı ASUS ROG Strix G16'mda bir süre kullandım ve geliştirdim. 
 - Sade ana ekran: Şimdi Ayarla, "Bu parlaklığı beğendim", Karanlıkta / Aydınlıkta / Duyarlılık sürgüleri (canlı önizlemeli).
 - Elle parlaklık değiştirince "Bunu hatırlayayım mı?" bildirimi çıkıyor ve eğri öğreniliyor.
 - Kalibrasyon grafiğindeki noktalar sürüklenebiliyor; çift tıkla ekleme, sağ tıkla silme, Ctrl+Z ile geri alma var.
-- Periyodik ölçüm aralığı ana sayfadan seçilebiliyor (2–60 dk).
+- Uygulama açıkken saatin yanında simgesi var (tıkla: pencereyi aç; sağ tık: Şimdi Ayarla / Aç / Çıkış). Pencere kapanınca simge de gidiyor, arka plan süreci yok.
 
 ### Kurulum
 - Inno Setup ile tek dosyalık kurulum (`build-setup.ps1`). .NET ve yönetici izni gerektirmiyor.
