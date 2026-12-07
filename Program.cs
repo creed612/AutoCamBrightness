@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -172,13 +172,16 @@ internal static class Program
             return UninstallTasks();
         }
 
-        if (args.Length == 0 || Has("--gui") || Has("--panel"))
+        if (args.Length == 0 || Has("--gui") || Has("--panel") || Has("--tray"))
         {
             // One GUI at a time: a second launch (e.g. Start menu while the app sits next to the clock)
             // brings the running window back instead of opening another one.
             using var guiMutex = new Mutex(initiallyOwned: true, "Local\\AutoCamBrightness_Gui", out bool isFirstGui);
+            bool startInTray = Has("--tray");
             if (!isFirstGui)
             {
+                // Windows sign-in start (--tray) must not pop up an already running window
+                if (startInTray) return 0;
                 try
                 {
                     NativeMethods.AllowSetForegroundWindow(-1); // ASFW_ANY
@@ -195,7 +198,7 @@ internal static class Program
             System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
             System.Windows.Forms.Application.EnableVisualStyles();
             System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
-            System.Windows.Forms.Application.Run(new GuiForm(config));
+            System.Windows.Forms.Application.Run(new GuiForm(config, startHidden: startInTray));
             return 0;
         }
 
@@ -832,6 +835,7 @@ internal static class Program
             Console.WriteLine("Kullanım:");
             Console.WriteLine("  AutoCamBrightness.exe                 Kontrol ve Kalibrasyon arayüzünü açar");
             Console.WriteLine("  AutoCamBrightness.exe --now           Penceresiz anlık ölçüm ve parlaklık ayarı");
+            Console.WriteLine("  AutoCamBrightness.exe --tray          Pencere açmadan saatin yanında başlat");
             Console.WriteLine("  AutoCamBrightness.exe --auto          Açılış/uyanış modu (gecikme + cooldown)");
             Console.WriteLine("  AutoCamBrightness.exe --periodic      Periyodik mod (kilit/boşta/manuel ayar korumalı)");
             Console.WriteLine("  AutoCamBrightness.exe --test          Detaylı konsol çıktısıyla ölçüm ve ayar");
@@ -846,6 +850,7 @@ internal static class Program
             Console.WriteLine("Usage:");
             Console.WriteLine("  AutoCamBrightness.exe                 Open Control & Calibration GUI");
             Console.WriteLine("  AutoCamBrightness.exe --now           Silent one-shot measurement & adjustment");
+            Console.WriteLine("  AutoCamBrightness.exe --tray          Start next to the clock without a window");
             Console.WriteLine("  AutoCamBrightness.exe --auto          Startup/wake mode (wake delay + cooldown)");
             Console.WriteLine("  AutoCamBrightness.exe --periodic      Periodic mode (skips when locked/idle/manually overridden)");
             Console.WriteLine("  AutoCamBrightness.exe --test          Measure & adjust with verbose output");

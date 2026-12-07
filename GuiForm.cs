@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -50,9 +50,13 @@ internal sealed class GuiForm : Form
     // Set by the installer/uninstaller so the app really exits (closing the window only hides it to the tray).
     internal const string ExitSignalName = @"Local\AutoCamBrightness_GuiExit";
 
-    public GuiForm(AppConfig config)
+    // Started by Windows sign-in (--tray): stay next to the clock until the user opens the window.
+    private bool _startHidden;
+
+    public GuiForm(AppConfig config, bool startHidden = false)
     {
         _config = config;
+        _startHidden = startHidden;
         Theme.ApplyThemePreference(_config.ThemePreference);
 
         _appIcon = LoadAppIcon();
@@ -329,6 +333,25 @@ internal sealed class GuiForm : Form
                 $"Sürüm {AboutPage.GetDisplayVersion()}"),
             _ => brText
         };
+    }
+
+    protected override void SetVisibleCore(bool value)
+    {
+        if (_startHidden && value)
+        {
+            // Application.Run makes the form visible once; swallow that so only the tray icon appears.
+            // The next Show() (tray click, second launch) runs the normal first-show path.
+            _startHidden = false;
+            if (!IsHandleCreated) CreateHandle();
+            base.SetVisibleCore(false);
+            if (_trayIcon is not null && !IsDisposed)
+            {
+                UpdateTrayTooltip();
+                _trayIcon.Visible = true;
+            }
+            return;
+        }
+        base.SetVisibleCore(value);
     }
 
     private async void OnFormFirstShown(object? sender, EventArgs e)
@@ -672,6 +695,11 @@ internal sealed class GuiForm : Form
         if (WindowState == FormWindowState.Minimized)
         {
             WindowState = FormWindowState.Normal;
+        }
+        else if (NativeMethods.IsIconic(Handle))
+        {
+            // Windows may apply the launcher's "minimized" start mode to the first real show
+            NativeMethods.ShowWindow(Handle, 9); // SW_RESTORE
         }
         BringToFront();
         Activate();
@@ -1021,4 +1049,10 @@ internal static partial class NativeMethods
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     internal static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    internal static extern bool IsIconic(IntPtr hWnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    internal static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 }

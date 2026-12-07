@@ -40,9 +40,16 @@ turkish.InstantShortcutDesc=Webcam ile ortam ışığını ölçerek ekran parla
 english.InstantShortcutDesc=Silently measures ambient light via webcam and adjusts display brightness
 turkish.RegisteringTasks=Açılış ve uyanış zamanlanmış görevi kaydediliyor...
 english.RegisteringTasks=Registering startup and wake scheduled task...
+turkish.StartupEntry=Windows açılışında başlat (saatin yanında, pencere açılmadan)
+english.StartupEntry=Start with Windows (next to the clock, no window)
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "startup"; Description: "{cm:StartupEntry}"
+
+[Registry]
+; Listed under Settings > Apps > Startup, where it can be turned off
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: """{app}\{#MyAppExeName}"" --tray"; Flags: uninsdeletevalue; Tasks: startup
 
 [Files]
 Source: "..\publish\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
