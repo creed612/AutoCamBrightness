@@ -172,6 +172,7 @@ internal sealed class GuiForm : Form
         _schedulePage.StartupWakeToggleRequested += SetStartupWakeAsync;
 
         _brightnessPage.PeriodicToggleRequested += SetPeriodicAsync;
+        _brightnessPage.PeriodicSettingsChanged += ApplyPeriodicSettingsAsync;
         _schedulePage.PeriodicToggleRequested += SetPeriodicAsync;
         _schedulePage.PeriodicSettingsChanged += ApplyPeriodicSettingsAsync;
 
@@ -193,9 +194,17 @@ internal sealed class GuiForm : Form
         _advancedPage.Visible = page == AppPage.Advanced;
         _aboutPage.Visible = page == AppPage.About;
 
-        if (page == AppPage.Calibration)
+        if (page == AppPage.Brightness)
+        {
+            _brightnessPage.SyncToggles(_startupWakeActive, _config.PeriodicEnabled);
+        }
+        else if (page == AppPage.Calibration)
         {
             _calibrationPage.RefreshCurveAndPoints();
+        }
+        else if (page == AppPage.Schedule)
+        {
+            _schedulePage.RefreshFromConfig();
         }
         else if (page == AppPage.Advanced)
         {

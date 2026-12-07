@@ -22,16 +22,18 @@ public sealed record LightMeasurement(
     double RawUnnormalizedY = 0.0,
     double UnclampedEffectiveY = 0.0,
     double BaseEffectiveY = 0.0,
-    bool BracketSkipped = false
+    bool BracketSkipped = false,
+    bool LightSourceInView = false
 );
 
 public static unsafe class WebcamLightSensor
 {
     private const double TrimmedMeanDropTopFraction = 0.03;
     // Measured on ASUS ROG Strix G16 ("USB2.0 HD UVC WebCam", 320x240, base -5):
-    // +1 exposure step scales Y by ~1.9 in mid-range (Y 35..90); above ~130 the curve compresses
-    // (-5->-4: ~1.7, -4->-3: ~1.5) due to sensor/tone saturation; near black (-7->-6) ratio is ~2.5.
+    // +1 exposure step scales Y by ~1.9 in mid-range (Y 35..90); above ~130 the curve compresses.
     private const double ExposureStepRatio = 1.9;
+    // Measured ratio between -3 and -2 near black (~20 -> ~48) for 1-step dark extension.
+    private const double DarkExtensionStepRatio = 2.4;
     private const double SettleMaxRelativeDiff = 0.04;
     private const double SettleMinDenominatorY = 2.5;
     private const double SpreadExtraTriggerFraction = 0.15;
@@ -43,9 +45,14 @@ public static unsafe class WebcamLightSensor
     private const int BracketMaxSampleFrames = 4;
     private const double HighlightClippedThreshold = 0.02;
     private const int HighlightMaxBracketSteps = 2;
-    private const double LowLightThresholdY = 12.0;
-    private const int LowLightExposureBoostSteps = 2;
-    private const int LowLightMaxExposureLog2 = -3;
+    private const double LowLightThresholdY = 10.0;
+    private const int LowLightExposureBoostSteps = 1;
+    private const int LowLightMaxExposureLog2 = -2;
+    private const double FaceReflectionMaxPeripheryY = 60.0;
+    private const double LightSourceMaxCenterY = 10.0;
+    private const double LightSourceMinClippedFraction = 0.003;
+    private const double LightSourceMaxClippedFraction = 0.02;
+    private const double LightSourceMinRemainingPeripheryFraction = 0.25;
     private const long NormalReadLoopDeadlineMs = 6000;
     private const long MinBracketRemainingBudgetMs = 350;
 
@@ -640,6 +647,10 @@ public static unsafe class WebcamLightSensor
             CaptureBatchResult chosenResult = normalResult;
             int extendedExposureSteps = 0;
             bool bracketSkipped = false;
+            bool lightSourceInView = IsLightSourceInView(normalResult.MedianCenterY, normalResult.MedianClippedFraction);
+            double baseEffectiveY = lightSourceInView
+                ? normalResult.MedianRobustEffectiveY
+                : normalResult.MedianEffectiveY;
 
             if (usedManualExposure &&
                 hasExpRange &&
@@ -701,7 +712,7 @@ public static unsafe class WebcamLightSensor
                         }
                     }
                 }
-                else if (config.LowLightExtensionEnabled && normalResult.MedianEffectiveY < LowLightThresholdY)
+                else if (config.LowLightExtensionEnabled && baseEffectiveY < LowLightThresholdY)
                 {
                     int maxAllowedExp = Math.Min(LowLightMaxExposureLog2, expMax);
                     int extExp = Math.Min(baseExp + LowLightExposureBoostSteps, maxAllowedExp);
@@ -749,18 +760,30 @@ public static unsafe class WebcamLightSensor
 
             double scaleFactor = extendedExposureSteps == 0
                 ? 1.0
-                : Math.Pow(ExposureStepRatio, -extendedExposureSteps);
+                : extendedExposureSteps > 0
+                    ? Math.Pow(DarkExtensionStepRatio, -extendedExposureSteps)
+                    : Math.Pow(ExposureStepRatio, -extendedExposureSteps);
 
-            double baseEffectiveY = normalResult.MedianEffectiveY;
+            double chosenPeripheryY = lightSourceInView
+                ? chosenResult.MedianRobustPeripheryY
+                : chosenResult.MedianPeripheryY;
+            double chosenEffectiveY = lightSourceInView
+                ? chosenResult.MedianRobustEffectiveY
+                : chosenResult.MedianEffectiveY;
+
             double rawUnnormalizedY = chosenResult.MedianRawY;
             double avgRawY = chosenResult.MedianRawY * scaleFactor;
-            double avgPeripheryY = chosenResult.MedianPeripheryY * scaleFactor;
+            double avgPeripheryY = chosenPeripheryY * scaleFactor;
             double avgCenterY = chosenResult.MedianCenterY * scaleFactor;
-            double unclampedEffectiveY = chosenResult.MedianEffectiveY * scaleFactor;
-            double clampedEffectiveY = Math.Clamp(unclampedEffectiveY, 0.0, 255.0);
+            double unclampedEffectiveY = chosenEffectiveY * scaleFactor;
+            double clampedEffectiveY = extendedExposureSteps > 0
+                ? Math.Clamp(unclampedEffectiveY, 0.0, LowLightThresholdY)
+                : Math.Clamp(unclampedEffectiveY, 0.0, 255.0);
             double avgDarkRatio = normalResult.MedianDarkRatio;
             double clippedFraction = chosenResult.MedianClippedFraction;
-            double frameSpread = chosenResult.FrameSpread;
+            double frameSpread = lightSourceInView
+                ? chosenResult.RobustFrameSpread
+                : chosenResult.FrameSpread;
             double avgNoise = chosenResult.NoisePairs > 0
                 ? chosenResult.MedianNoise * scaleFactor
                 : normalResult.MedianNoise;
@@ -785,6 +808,10 @@ public static unsafe class WebcamLightSensor
                 string dumpNote = extendedExposureSteps != 0
                     ? $"{rowOrderNote} | ext={extendedExposureSteps:+0;-0;0}"
                     : (bracketSkipped ? $"{rowOrderNote} | bracket skipped" : rowOrderNote);
+                if (lightSourceInView)
+                {
+                    dumpNote += " | light-src";
+                }
                 if (!FrameDump.TrySaveGridPng(dumpPath, lastGrid, gridW, gridH, width, height, stepX, stepY, dumpNote, out string? dumpErr) &&
                     !string.IsNullOrWhiteSpace(explicitDumpPath))
                 {
@@ -814,7 +841,8 @@ public static unsafe class WebcamLightSensor
                 Math.Round(rawUnnormalizedY, 2),
                 Math.Round(unclampedEffectiveY, 2),
                 Math.Round(baseEffectiveY, 2),
-                bracketSkipped);
+                bracketSkipped,
+                lightSourceInView);
 
             return true;
         }
@@ -875,12 +903,15 @@ public static unsafe class WebcamLightSensor
         public int NoisePairs;
         public double MedianRawY;
         public double MedianPeripheryY;
+        public double MedianRobustPeripheryY;
         public double MedianCenterY;
         public double MedianEffectiveY;
+        public double MedianRobustEffectiveY;
         public double MedianDarkRatio;
         public double MedianClippedFraction;
         public double MedianNoise;
         public double FrameSpread;
+        public double RobustFrameSpread;
         public byte[]? LastGrid;
     }
 
@@ -975,8 +1006,10 @@ public static unsafe class WebcamLightSensor
 
         var rawYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
         var peripheryYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
+        var robustPeripheryYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
         var centerYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
         var effectiveYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
+        var robustEffectiveYs = new List<double>(targetSamples + MaxSpreadExtraFrames);
         var darkRatios = new List<double>(targetSamples + MaxSpreadExtraFrames);
         var clippedFractions = new List<double>(targetSamples + MaxSpreadExtraFrames);
         var noises = new List<double>(targetSamples + MaxSpreadExtraFrames);
@@ -1045,12 +1078,7 @@ public static unsafe class WebcamLightSensor
                         bottomUp,
                         negotiatedStride,
                         ref prevGrid,
-                        out double frameMeanY,
-                        out double framePeripheryY,
-                        out double frameCenterY,
-                        out double frameDarkRatio,
-                        out double frameClippedFraction,
-                        out double? frameNoise))
+                        out FrameAnalysis analysis))
                 {
                     continue;
                 }
@@ -1059,36 +1087,39 @@ public static unsafe class WebcamLightSensor
 
                 if (validFramesSeen <= warmupFrames)
                 {
-                    prevWarmupMeanY = frameMeanY;
+                    prevWarmupMeanY = analysis.MeanY;
                     continue;
                 }
 
                 if (!settled)
                 {
                     settleDiscarded++;
-                    if ((prevWarmupMeanY.HasValue && AreConsecutiveFramesSettled(prevWarmupMeanY.Value, frameMeanY)) ||
+                    if ((prevWarmupMeanY.HasValue && AreConsecutiveFramesSettled(prevWarmupMeanY.Value, analysis.MeanY)) ||
                         settleDiscarded >= maxSettleDiscard)
                     {
                         settled = true;
                     }
 
-                    prevWarmupMeanY = frameMeanY;
+                    prevWarmupMeanY = analysis.MeanY;
                     if (!settled)
                     {
                         continue;
                     }
                 }
 
-                double frameEffectiveY = ComputeEffectiveY(framePeripheryY, frameCenterY, peripheryWeightPercent);
-                rawYs.Add(frameMeanY);
-                peripheryYs.Add(framePeripheryY);
-                centerYs.Add(frameCenterY);
+                double frameEffectiveY = ComputeEffectiveY(analysis.PeripheryY, analysis.CenterY, peripheryWeightPercent);
+                double frameRobustEffectiveY = ComputeEffectiveY(analysis.RobustPeripheryY, analysis.CenterY, peripheryWeightPercent);
+                rawYs.Add(analysis.MeanY);
+                peripheryYs.Add(analysis.PeripheryY);
+                robustPeripheryYs.Add(analysis.RobustPeripheryY);
+                centerYs.Add(analysis.CenterY);
                 effectiveYs.Add(frameEffectiveY);
-                darkRatios.Add(frameDarkRatio);
-                clippedFractions.Add(frameClippedFraction);
-                if (frameNoise.HasValue)
+                robustEffectiveYs.Add(frameRobustEffectiveY);
+                darkRatios.Add(analysis.DarkRatio);
+                clippedFractions.Add(analysis.ClippedFraction);
+                if (analysis.TemporalNoise.HasValue)
                 {
-                    noises.Add(frameNoise.Value);
+                    noises.Add(analysis.TemporalNoise.Value);
                 }
 
                 if (!extraTriggered && effectiveYs.Count == sampleFrames)
@@ -1111,18 +1142,22 @@ public static unsafe class WebcamLightSensor
         if (effectiveYs.Count > 0)
         {
             double medianEffectiveY = ComputeMedian(effectiveYs);
+            double medianRobustEffectiveY = ComputeMedian(robustEffectiveYs);
             result = new CaptureBatchResult
             {
                 Collected = effectiveYs.Count,
                 NoisePairs = noises.Count,
                 MedianRawY = ComputeMedian(rawYs),
                 MedianPeripheryY = ComputeMedian(peripheryYs),
+                MedianRobustPeripheryY = ComputeMedian(robustPeripheryYs),
                 MedianCenterY = ComputeMedian(centerYs),
                 MedianEffectiveY = medianEffectiveY,
+                MedianRobustEffectiveY = medianRobustEffectiveY,
                 MedianDarkRatio = ComputeMedian(darkRatios),
                 MedianClippedFraction = ComputeMedian(clippedFractions),
                 MedianNoise = noises.Count > 0 ? ComputeMedian(noises) : 0.0,
                 FrameSpread = ComputeRelativeSpread(effectiveYs, medianEffectiveY),
+                RobustFrameSpread = ComputeRelativeSpread(robustEffectiveYs, medianRobustEffectiveY),
                 LastGrid = prevGrid
             };
         }
@@ -1168,11 +1203,16 @@ public static unsafe class WebcamLightSensor
     {
         double basePeripheryWeight = Math.Clamp(peripheryWeightPercent / 100.0, 0.0, 1.0);
         // Mitigate laptop screen reflection off user's face in dark rooms
-        double peripheryWeight = (peripheryY < 28.0 && centerY > peripheryY * 1.9)
+        double peripheryWeight = (peripheryY < FaceReflectionMaxPeripheryY && centerY > peripheryY * 1.9)
             ? Math.Max(basePeripheryWeight, 0.85)
             : basePeripheryWeight;
         return peripheryWeight * peripheryY + (1.0 - peripheryWeight) * centerY;
     }
+
+    internal static bool IsLightSourceInView(double centerY, double clippedFraction) =>
+        centerY < LightSourceMaxCenterY &&
+        clippedFraction >= LightSourceMinClippedFraction &&
+        clippedFraction <= LightSourceMaxClippedFraction;
 
     private static double ComputeEstimatedLux(
         double unclampedEffectiveY,
@@ -1229,6 +1269,157 @@ public static unsafe class WebcamLightSensor
         return (double)sum / keep;
     }
 
+    private static int FindHistogramKth(ReadOnlySpan<int> hist, int k)
+    {
+        int cumulative = 0;
+        for (int v = 0; v < 256; v++)
+        {
+            cumulative += hist[v];
+            if (cumulative > k)
+            {
+                return v;
+            }
+        }
+        return 255;
+    }
+
+    private static double ComputeHistogramMedian(ReadOnlySpan<int> hist, int totalCount)
+    {
+        if (totalCount <= 0) return 0.0;
+        int mid = totalCount / 2;
+        if ((totalCount & 1) == 1)
+        {
+            return FindHistogramKth(hist, mid);
+        }
+        int a = FindHistogramKth(hist, mid - 1);
+        int b = FindHistogramKth(hist, mid);
+        return (a + b) * 0.5;
+    }
+
+    private static double ComputeRobustPeripheryMedian(
+        byte[] grid,
+        int width,
+        int height,
+        int stepX,
+        int stepY,
+        int gridW,
+        int gridH,
+        int xLeft,
+        int xRight,
+        int yUpper,
+        ReadOnlySpan<int> histAllPeriphery,
+        int cntPeriphery,
+        int clippedCount,
+        double fallbackMeanY)
+    {
+        if (cntPeriphery <= 0)
+        {
+            return fallbackMeanY;
+        }
+
+        if (clippedCount <= 0)
+        {
+            return ComputeHistogramMedian(histAllPeriphery, cntPeriphery);
+        }
+
+        bool[] excluded = new bool[gridW * gridH];
+        for (int gy = 0; gy < gridH; gy++)
+        {
+            int rowBase = gy * gridW;
+            for (int gx = 0; gx < gridW; gx++)
+            {
+                if (grid[rowBase + gx] < 250)
+                {
+                    continue;
+                }
+
+                int y0 = Math.Max(0, gy - 1);
+                int y1 = Math.Min(gridH - 1, gy + 1);
+                int x0 = Math.Max(0, gx - 1);
+                int x1 = Math.Min(gridW - 1, gx + 1);
+                for (int ny = y0; ny <= y1; ny++)
+                {
+                    int nRowBase = ny * gridW;
+                    for (int nx = x0; nx <= x1; nx++)
+                    {
+                        excluded[nRowBase + nx] = true;
+                    }
+                }
+            }
+        }
+
+        Span<int> histKeptPeriphery = stackalloc int[256];
+        int cntKept = 0;
+        for (int gy = 0; gy < gridH; gy++)
+        {
+            int y = gy * stepY;
+            int rowBase = gy * gridW;
+            for (int gx = 0; gx < gridW; gx++)
+            {
+                int x = gx * stepX;
+                if (y < yUpper || x < xLeft || x > xRight)
+                {
+                    int cellIdx = rowBase + gx;
+                    if (!excluded[cellIdx])
+                    {
+                        histKeptPeriphery[grid[cellIdx]]++;
+                        cntKept++;
+                    }
+                }
+            }
+        }
+
+        return cntKept >= cntPeriphery * LightSourceMinRemainingPeripheryFraction
+            ? ComputeHistogramMedian(histKeptPeriphery, cntKept)
+            : ComputeHistogramMedian(histAllPeriphery, cntPeriphery);
+    }
+
+    internal readonly record struct FrameAnalysis(
+        double MeanY,
+        double PeripheryY,
+        double RobustPeripheryY,
+        double CenterY,
+        double DarkRatio,
+        double ClippedFraction,
+        double? TemporalNoise);
+
+    internal static double EvaluateSyntheticRgb32FrameEffectiveY(
+        byte[] bgraBytes,
+        int width,
+        int height,
+        int peripheryWeightPercent,
+        out bool lightSourceInView,
+        out double peripheryY,
+        out double centerY,
+        out double clippedFraction)
+    {
+        byte[]? prevGrid = null;
+        fixed (byte* pData = bgraBytes)
+        {
+            if (!AnalyzeRawBuffer(
+                    pData,
+                    (uint)bgraBytes.Length,
+                    width,
+                    height,
+                    MFVideoFormat_RGB32,
+                    bottomUp: false,
+                    negotiatedStride: width * 4,
+                    ref prevGrid,
+                    out FrameAnalysis analysis))
+            {
+                lightSourceInView = false;
+                peripheryY = centerY = clippedFraction = 0.0;
+                return 0.0;
+            }
+
+            lightSourceInView = IsLightSourceInView(analysis.CenterY, analysis.ClippedFraction);
+            peripheryY = lightSourceInView ? analysis.RobustPeripheryY : analysis.PeripheryY;
+            centerY = analysis.CenterY;
+            clippedFraction = analysis.ClippedFraction;
+            return ComputeEffectiveY(peripheryY, analysis.CenterY, peripheryWeightPercent);
+        }
+    }
+
     private static bool AnalyzeSampleFrame(
         IntPtr pSample,
         int width,
@@ -1237,15 +1428,9 @@ public static unsafe class WebcamLightSensor
         bool bottomUp,
         int negotiatedStride,
         ref byte[]? prevGrid,
-        out double meanY,
-        out double peripheryY,
-        out double centerY,
-        out double darkRatio,
-        out double clippedFraction,
-        out double? temporalNoise)
+        out FrameAnalysis analysis)
     {
-        meanY = peripheryY = centerY = darkRatio = clippedFraction = 0;
-        temporalNoise = null;
+        analysis = default;
 
         if (SampleConvertToContiguousBuffer(pSample, out IntPtr pBuffer) < 0 || pBuffer == IntPtr.Zero)
         {
@@ -1261,140 +1446,7 @@ public static unsafe class WebcamLightSensor
 
             try
             {
-                GetGridGeometry(width, height, out int stepX, out int stepY, out int gridW, out int gridH);
-                int gridCount = gridW * gridH;
-
-                byte[] curGrid = new byte[gridCount];
-
-                bool isRgb32 = subtype == MFVideoFormat_RGB32 || subtype == MFVideoFormat_ARGB32;
-                bool isYuy2 = subtype == MFVideoFormat_YUY2;
-                bool isNv12 = subtype == MFVideoFormat_NV12;
-
-                int absNegotiated = negotiatedStride != 0 ? Math.Abs(negotiatedStride) : 0;
-                int rowStride;
-                if (isRgb32)
-                {
-                    int minStride = width * 4;
-                    rowStride = (absNegotiated >= minStride && (ulong)absNegotiated * (ulong)height <= currentLen)
-                        ? absNegotiated
-                        : (int)(currentLen / (uint)height);
-                    if (rowStride < minStride) return false;
-                }
-                else if (isYuy2)
-                {
-                    int minStride = width * 2;
-                    rowStride = (absNegotiated >= minStride && (ulong)absNegotiated * (ulong)height <= currentLen)
-                        ? absNegotiated
-                        : (int)(currentLen / (uint)height);
-                    if (rowStride < minStride) return false;
-                }
-                else if (isNv12)
-                {
-                    // NV12 total size = stride * height * 3 / 2
-                    rowStride = (absNegotiated >= width && ((ulong)absNegotiated * (ulong)height * 3UL) / 2UL <= currentLen)
-                        ? absNegotiated
-                        : (int)((currentLen * 2) / (uint)(height * 3));
-                    if (rowStride < width) rowStride = width;
-                    if ((uint)(rowStride * height) > currentLen) return false;
-                }
-                else
-                {
-                    return false;
-                }
-
-                Span<int> histPeriphery = stackalloc int[256];
-                Span<int> histCenter = stackalloc int[256];
-                Span<int> histAll = stackalloc int[256];
-                int cntPeriphery = 0;
-                int cntCenter = 0;
-                int darkCount = 0;
-                int clippedCount = 0;
-                int idx = 0;
-
-                int xLeft = (int)(width * 0.22);
-                int xRight = (int)(width * 0.78);
-                int yUpper = (int)(height * 0.35);
-
-                for (int y = 0; y < height; y += stepY)
-                {
-                    int memRow = bottomUp ? (height - 1 - y) : y;
-                    byte* row = pData + (memRow * rowStride);
-                    for (int x = 0; x < width; x += stepX)
-                    {
-                        byte lum;
-                        if (isRgb32)
-                        {
-                            int off = x * 4;
-                            int b = row[off];
-                            int g = row[off + 1];
-                            int r = row[off + 2];
-                            lum = (byte)((77 * r + 150 * g + 29 * b) >> 8);
-                        }
-                        else if (isYuy2)
-                        {
-                            // Y0 U Y1 V -> Y is at x * 2; expand video range 16..235 to 0..255
-                            int yRaw = row[x * 2];
-                            lum = (byte)Math.Clamp(((yRaw - 16) * 255) / 219, 0, 255);
-                        }
-                        else
-                        {
-                            int yRaw = row[x];
-                            lum = (byte)Math.Clamp(((yRaw - 16) * 255) / 219, 0, 255);
-                        }
-
-                        curGrid[idx++] = lum;
-
-                        if (lum < 22)
-                        {
-                            darkCount++;
-                        }
-                        if (lum >= 250)
-                        {
-                            clippedCount++;
-                        }
-
-                        if (y < yUpper || x < xLeft || x > xRight)
-                        {
-                            histPeriphery[lum]++;
-                            cntPeriphery++;
-                        }
-                        else
-                        {
-                            histCenter[lum]++;
-                            cntCenter++;
-                        }
-                    }
-                }
-
-                if (idx == 0) return false;
-
-                for (int v = 0; v < 256; v++)
-                {
-                    histAll[v] = histPeriphery[v] + histCenter[v];
-                }
-
-                meanY = ComputeTopTrimmedMean(histAll, idx, TrimmedMeanDropTopFraction);
-                peripheryY = cntPeriphery > 0
-                    ? ComputeTopTrimmedMean(histPeriphery, cntPeriphery, TrimmedMeanDropTopFraction)
-                    : meanY;
-                centerY = cntCenter > 0
-                    ? ComputeTopTrimmedMean(histCenter, cntCenter, TrimmedMeanDropTopFraction)
-                    : meanY;
-                darkRatio = (double)darkCount / idx;
-                clippedFraction = (double)clippedCount / idx;
-
-                if (prevGrid is not null && prevGrid.Length == idx)
-                {
-                    long diffSum = 0;
-                    for (int i = 0; i < idx; i++)
-                    {
-                        diffSum += Math.Abs(curGrid[i] - prevGrid[i]);
-                    }
-                    temporalNoise = (double)diffSum / idx;
-                }
-
-                prevGrid = curGrid;
-                return true;
+                return AnalyzeRawBuffer(pData, currentLen, width, height, subtype, bottomUp, negotiatedStride, ref prevGrid, out analysis);
             }
             finally
             {
@@ -1405,6 +1457,176 @@ public static unsafe class WebcamLightSensor
         {
             SafeRelease(ref pBuffer);
         }
+    }
+
+    private static bool AnalyzeRawBuffer(
+        byte* pData,
+        uint currentLen,
+        int width,
+        int height,
+        Guid subtype,
+        bool bottomUp,
+        int negotiatedStride,
+        ref byte[]? prevGrid,
+        out FrameAnalysis analysis)
+    {
+        analysis = default;
+        if (pData == null || currentLen == 0 || width <= 0 || height <= 0)
+        {
+            return false;
+        }
+
+        GetGridGeometry(width, height, out int stepX, out int stepY, out int gridW, out int gridH);
+        int gridCount = gridW * gridH;
+
+        byte[] curGrid = new byte[gridCount];
+
+        bool isRgb32 = subtype == MFVideoFormat_RGB32 || subtype == MFVideoFormat_ARGB32;
+        bool isYuy2 = subtype == MFVideoFormat_YUY2;
+        bool isNv12 = subtype == MFVideoFormat_NV12;
+
+        int absNegotiated = negotiatedStride != 0 ? Math.Abs(negotiatedStride) : 0;
+        int rowStride;
+        if (isRgb32)
+        {
+            int minStride = width * 4;
+            rowStride = (absNegotiated >= minStride && (ulong)absNegotiated * (ulong)height <= currentLen)
+                ? absNegotiated
+                : (int)(currentLen / (uint)height);
+            if (rowStride < minStride) return false;
+        }
+        else if (isYuy2)
+        {
+            int minStride = width * 2;
+            rowStride = (absNegotiated >= minStride && (ulong)absNegotiated * (ulong)height <= currentLen)
+                ? absNegotiated
+                : (int)(currentLen / (uint)height);
+            if (rowStride < minStride) return false;
+        }
+        else if (isNv12)
+        {
+            // NV12 total size = stride * height * 3 / 2
+            rowStride = (absNegotiated >= width && ((ulong)absNegotiated * (ulong)height * 3UL) / 2UL <= currentLen)
+                ? absNegotiated
+                : (int)((currentLen * 2) / (uint)(height * 3));
+            if (rowStride < width) rowStride = width;
+            if ((uint)(rowStride * height) > currentLen) return false;
+        }
+        else
+        {
+            return false;
+        }
+
+        Span<int> histPeriphery = stackalloc int[256];
+        Span<int> histCenter = stackalloc int[256];
+        Span<int> histAll = stackalloc int[256];
+        int cntPeriphery = 0;
+        int cntCenter = 0;
+        int darkCount = 0;
+        int clippedCount = 0;
+        int idx = 0;
+
+        int xLeft = (int)(width * 0.22);
+        int xRight = (int)(width * 0.78);
+        int yUpper = (int)(height * 0.35);
+
+        for (int y = 0; y < height; y += stepY)
+        {
+            int memRow = bottomUp ? (height - 1 - y) : y;
+            byte* row = pData + (memRow * rowStride);
+            for (int x = 0; x < width; x += stepX)
+            {
+                byte lum;
+                if (isRgb32)
+                {
+                    int off = x * 4;
+                    int b = row[off];
+                    int g = row[off + 1];
+                    int r = row[off + 2];
+                    lum = (byte)((77 * r + 150 * g + 29 * b) >> 8);
+                }
+                else if (isYuy2)
+                {
+                    // Y0 U Y1 V -> Y is at x * 2; expand video range 16..235 to 0..255
+                    int yRaw = row[x * 2];
+                    lum = (byte)Math.Clamp(((yRaw - 16) * 255) / 219, 0, 255);
+                }
+                else
+                {
+                    int yRaw = row[x];
+                    lum = (byte)Math.Clamp(((yRaw - 16) * 255) / 219, 0, 255);
+                }
+
+                curGrid[idx++] = lum;
+
+                if (lum < 22)
+                {
+                    darkCount++;
+                }
+                if (lum >= 250)
+                {
+                    clippedCount++;
+                }
+
+                if (y < yUpper || x < xLeft || x > xRight)
+                {
+                    histPeriphery[lum]++;
+                    cntPeriphery++;
+                }
+                else
+                {
+                    histCenter[lum]++;
+                    cntCenter++;
+                }
+            }
+        }
+
+        if (idx == 0) return false;
+
+        for (int v = 0; v < 256; v++)
+        {
+            histAll[v] = histPeriphery[v] + histCenter[v];
+        }
+
+        double meanY = ComputeTopTrimmedMean(histAll, idx, TrimmedMeanDropTopFraction);
+        double peripheryY = cntPeriphery > 0
+            ? ComputeTopTrimmedMean(histPeriphery, cntPeriphery, TrimmedMeanDropTopFraction)
+            : meanY;
+        double robustPeripheryY = ComputeRobustPeripheryMedian(
+            curGrid,
+            width,
+            height,
+            stepX,
+            stepY,
+            gridW,
+            gridH,
+            xLeft,
+            xRight,
+            yUpper,
+            histPeriphery,
+            cntPeriphery,
+            clippedCount,
+            meanY);
+        double centerY = cntCenter > 0
+            ? ComputeTopTrimmedMean(histCenter, cntCenter, TrimmedMeanDropTopFraction)
+            : meanY;
+        double darkRatio = (double)darkCount / idx;
+        double clippedFraction = (double)clippedCount / idx;
+
+        double? temporalNoise = null;
+        if (prevGrid is not null && prevGrid.Length == idx)
+        {
+            long diffSum = 0;
+            for (int i = 0; i < idx; i++)
+            {
+                diffSum += Math.Abs(curGrid[i] - prevGrid[i]);
+            }
+            temporalNoise = (double)diffSum / idx;
+        }
+
+        prevGrid = curGrid;
+        analysis = new FrameAnalysis(meanY, peripheryY, robustPeripheryY, centerY, darkRatio, clippedFraction, temporalNoise);
+        return true;
     }
 
     private static void ConfigureOptimalVideoFormat(

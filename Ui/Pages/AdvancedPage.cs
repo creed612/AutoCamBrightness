@@ -126,7 +126,7 @@ internal sealed class AdvancedPage : UserControl
         };
 
         _tglFixedExp = new IosToggle();
-        _numExpStep = new NumericStepper { Minimum = -11, Maximum = -1, Increment = 1 };
+        _numExpStep = new NumericStepper { Minimum = -11, Maximum = -2, Increment = 1 };
         _tglLockWb = new IosToggle();
         _tglWaitStable = new IosToggle();
         _numStableThreshold = new NumericStepper { Minimum = 0.2m, Maximum = 10.0m, Increment = 0.2m, DecimalPlaces = 1 };
@@ -278,7 +278,7 @@ internal sealed class AdvancedPage : UserControl
             _tglLogging.SetChecked(_config.EnableLogging, animate: false, raiseEvent: false);
 
             _tglFixedExp.SetChecked(_config.UseFixedExposureIfSupported, animate: false, raiseEvent: false);
-            _numExpStep.SetValue(Math.Clamp(_config.FixedExposureLog2Sec, -11, -1), false);
+            _numExpStep.SetValue(Math.Clamp(_config.FixedExposureLog2Sec, -11, -2), false);
             _numExpStep.Enabled = _tglFixedExp.Checked;
 
             _tglLockWb.SetChecked(_config.LockBacklightAndWhiteBalance, animate: false, raiseEvent: false);

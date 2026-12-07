@@ -46,6 +46,28 @@ internal sealed class RunState
         PendingLearnMeasuredUnixMs = 0;
     }
 
+    public static void ClearPendingLearnOnDisk()
+    {
+        try
+        {
+            if (!File.Exists(FilePath)) return;
+            var state = Load();
+            if (state.PendingLearnBrightness >= 0 ||
+                state.PendingLearnEffectiveY >= 0 ||
+                state.PendingLearnLux >= 0 ||
+                state.PendingLearnUnixMs != 0 ||
+                state.PendingLearnMeasuredUnixMs != 0)
+            {
+                state.ClearPendingLearn();
+                state.Save();
+            }
+        }
+        catch
+        {
+            // Ignore state migration errors so startup never crashes
+        }
+    }
+
     private static string FilePath => Path.Combine(AppConfig.DataDirectory, "state.json");
 
     public static RunState Load()
@@ -263,9 +285,10 @@ internal static class Program
         WriteVerbose(isVerbose, I18n.T(
             $"Raw Luminance Y   : Raw={measurement.RawUnnormalizedY:F1} | Avg={measurement.RawMeanY:F1} | Base={measurement.BaseEffectiveY:F1} | Periphery={measurement.PeripheryMeanY:F1} | Center={measurement.CenterMeanY:F1} | Effective={effDetailEn}",
             $"Ham Parlaklık Y   : Ham={measurement.RawUnnormalizedY:F1} | Ort={measurement.RawMeanY:F1} | Temel={measurement.BaseEffectiveY:F1} | Çevre={measurement.PeripheryMeanY:F1} | Merkez={measurement.CenterMeanY:F1} | Efektif={effDetailTr}"));
+        string lightSrcFlag = measurement.LightSourceInView ? " | isik-kaynagi=1" : "";
         WriteVerbose(isVerbose, I18n.T(
-            $"Noise / Quality   : Noise={measurement.TemporalNoise:F2} | DarkPixels={measurement.DarkPixelRatio:P0} | Clipped={measurement.ClippedFraction * 100.0:F1}% | Spread={measurement.FrameSpread * 100.0:F1}%",
-            $"Gürültü / Kalite  : Noise={measurement.TemporalNoise:F2} | KoyuPiksel={measurement.DarkPixelRatio:P0} | Kırpılan=%{measurement.ClippedFraction * 100.0:F1} | Yayılım=%{measurement.FrameSpread * 100.0:F1}"));
+            $"Noise / Quality   : Noise={measurement.TemporalNoise:F2} | DarkPixels={measurement.DarkPixelRatio:P0} | Clipped={measurement.ClippedFraction * 100.0:F1}% | Spread={measurement.FrameSpread * 100.0:F1}%{lightSrcFlag}",
+            $"Gürültü / Kalite  : Noise={measurement.TemporalNoise:F2} | KoyuPiksel={measurement.DarkPixelRatio:P0} | Kırpılan=%{measurement.ClippedFraction * 100.0:F1} | Yayılım=%{measurement.FrameSpread * 100.0:F1}{lightSrcFlag}"));
         WriteVerbose(isVerbose, I18n.T(
             $"Estimated Light   : ~{measurement.EstimatedLux:F1} Lux  ({measurement.ElapsedMs} ms)",
             $"Tahmini Işık      : ~{measurement.EstimatedLux:F1} Lux  ({measurement.ElapsedMs} ms)"));
@@ -582,11 +605,165 @@ internal static class Program
             anchorCfg.SensorCurve[2].Brightness == 90 &&
             anchorCfg.SensorCurve[3].Brightness == 90;
 
-        bool ok = boundsOk && monoSensorOk && monoLuxOk && firstAnchorOk && lastAnchorOk;
+        bool lightSrcTestOk = RunSyntheticLightSourceSelftest(out double darkEffY, out double uniformEffY);
+        bool migrationTestOk = RunMigrationSelftest();
+
+        bool ok = boundsOk && monoSensorOk && monoLuxOk && firstAnchorOk && lastAnchorOk && lightSrcTestOk && migrationTestOk;
         Console.WriteLine(ok
-            ? $"OK (y0={y0}, y255={y255}, lux0={lux0}, lux80={lux80}, monoSensor={monoSensorCfg.SensorCurve.Count}, monoLux={monoLuxCfg.LuxBrightnessCurve.Count}, anchors=ok)"
-            : $"FAIL (bounds={boundsOk}, monoSensor={monoSensorOk}, monoLux={monoLuxOk}, firstAnchor={firstAnchorOk}, lastAnchor={lastAnchorOk})");
+            ? $"OK (y0={y0}, y255={y255}, lux0={lux0}, lux80={lux80}, monoSensor={monoSensorCfg.SensorCurve.Count}, monoLux={monoLuxCfg.LuxBrightnessCurve.Count}, anchors=ok, lightSrcDarkY={darkEffY:F2}, uniformY={uniformEffY:F2}, migration=ok)"
+            : $"FAIL (bounds={boundsOk}, monoSensor={monoSensorOk}, monoLux={monoLuxOk}, firstAnchor={firstAnchorOk}, lastAnchor={lastAnchorOk}, lightSrc={lightSrcTestOk}[dark={darkEffY:F2},uni={uniformEffY:F2}], migration={migrationTestOk})");
         return ok ? 0 : 1;
+    }
+
+    private static bool RunSyntheticLightSourceSelftest(out double darkEffY, out double uniformEffY)
+    {
+        const int w = 320;
+        const int h = 240;
+        int xLeft = (int)(w * 0.22);
+        int xRight = (int)(w * 0.78);
+        int yUpper = (int)(h * 0.35);
+
+        byte[] darkWithLamp = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                bool isCenter = y >= yUpper && x >= xLeft && x <= xRight;
+                byte lum = isCenter ? (byte)5 : (byte)2;
+                int dx = Math.Abs(x - 45);
+                int dy = Math.Abs(y - 36);
+                if (dx <= 12 && dy <= 12)
+                {
+                    lum = 255; // small clipped lamp core (~0.95%)
+                }
+                else if (dx <= 27 && dy <= 27)
+                {
+                    lum = 140; // brighter flare halo around lamp
+                }
+
+                int off = (y * w + x) * 4;
+                darkWithLamp[off] = lum;
+                darkWithLamp[off + 1] = lum;
+                darkWithLamp[off + 2] = lum;
+                darkWithLamp[off + 3] = 255;
+            }
+        }
+
+        darkEffY = WebcamLightSensor.EvaluateSyntheticRgb32FrameEffectiveY(
+            darkWithLamp,
+            w,
+            h,
+            75,
+            out bool darkLightSrc,
+            out double darkPeripheryY,
+            out double darkCenterY,
+            out double darkClipped);
+
+        byte[] uniformFrame = new byte[w * h * 4];
+        for (int i = 0; i < w * h; i++)
+        {
+            int off = i * 4;
+            uniformFrame[off] = 70;
+            uniformFrame[off + 1] = 70;
+            uniformFrame[off + 2] = 70;
+            uniformFrame[off + 3] = 255;
+        }
+
+        uniformEffY = WebcamLightSensor.EvaluateSyntheticRgb32FrameEffectiveY(
+            uniformFrame,
+            w,
+            h,
+            75,
+            out bool uniformLightSrc,
+            out _,
+            out _,
+            out _);
+
+        return darkLightSrc &&
+            darkCenterY < 10.0 &&
+            darkClipped is >= 0.003 and <= 0.02 &&
+            darkPeripheryY < 5.0 &&
+            darkEffY < 5.0 &&
+            !uniformLightSrc &&
+            Math.Abs(uniformEffY - 70.0) < 0.01;
+    }
+
+    private static bool RunMigrationSelftest()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"acb-mig-test-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            string cfgPath = Path.Combine(tempDir, "config.json");
+            string backupPath = Path.Combine(tempDir, "config.olcek1-yedek.json");
+            const string oldJson = """
+                {
+                  "Language": "en",
+                  "ThemePreference": "dark",
+                  "FixedExposureLog2Sec": -5,
+                  "LowLightExtensionEnabled": false,
+                  "MinBrightness": 15,
+                  "MaxBrightness": 85,
+                  "Sensitivity": 4,
+                  "SensorCurve": [
+                    { "SensorY": 0.0, "Brightness": 15, "Note": "Old" },
+                    { "SensorY": 46.5, "Brightness": 70, "Note": "Old" }
+                  ]
+                }
+                """;
+            File.WriteAllText(cfgPath, oldJson, Encoding.UTF8);
+
+            var loaded = JsonSerializer.Deserialize<AppConfig>(oldJson);
+            if (loaded is null) return false;
+
+            bool pendingCleared = false;
+            bool migrated = loaded.TryMigrateFromOldScale(oldJson, cfgPath, tempDir, () => pendingCleared = true);
+            if (!migrated || !pendingCleared || !File.Exists(backupPath)) return false;
+
+            // Ensure existing backup is not overwritten if migration helper runs again
+            File.WriteAllText(backupPath, "sentinel", Encoding.UTF8);
+            loaded.MeasurementScaleVersion = 1;
+            loaded.TryMigrateFromOldScale("{\"MeasurementScaleVersion\":1}", cfgPath, tempDir, null);
+            bool backupPreserved = File.ReadAllText(backupPath) == "sentinel";
+
+            string migratedJson = File.ReadAllText(cfgPath);
+            var reloaded = JsonSerializer.Deserialize<AppConfig>(migratedJson);
+            if (reloaded is null) return false;
+
+            return backupPreserved &&
+                reloaded.MeasurementScaleVersion == AppConfig.CurrentMeasurementScaleVersion &&
+                reloaded.FixedExposureLog2Sec == -3 &&
+                reloaded.LowLightExtensionEnabled &&
+                reloaded.MinBrightness == 15 &&
+                reloaded.MaxBrightness == 85 &&
+                reloaded.ThemePreference == "dark" &&
+                reloaded.Language == "en" &&
+                reloaded.Sensitivity == 4 &&
+                reloaded.SensorCurve.Count == 4 &&
+                Math.Abs(reloaded.SensorCurve[0].SensorY - 0.0) < 0.01 && reloaded.SensorCurve[0].Brightness == 15 &&
+                Math.Abs(reloaded.SensorCurve[1].SensorY - 20.0) < 0.01 && reloaded.SensorCurve[1].Brightness == 40 &&
+                Math.Abs(reloaded.SensorCurve[2].SensorY - 70.0) < 0.01 && reloaded.SensorCurve[2].Brightness == 70 &&
+                Math.Abs(reloaded.SensorCurve[3].SensorY - 180.0) < 0.01 && reloaded.SensorCurve[3].Brightness == 85 &&
+                AppConfig.DetectJsonScaleVersion(migratedJson) == AppConfig.CurrentMeasurementScaleVersion;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch
+            {
+                // Ignore temp cleanup failures
+            }
+        }
     }
 
     private static void AttachParentConsoleIfNeeded()
@@ -669,7 +846,8 @@ internal static class Program
         string effStr = m.UnclampedEffectiveY > 255.05
             ? $"{m.EffectiveY:F1}({m.UnclampedEffectiveY:F1})"
             : $"{m.EffectiveY:F1}";
-        return $"Exp={expStr} | Bracket={bracketStr} | Clipped={m.ClippedFraction * 100.0:F1}% | RawY={m.RawUnnormalizedY:F1} | BaseY={m.BaseEffectiveY:F1} | EffectiveY={effStr} | Spread={m.FrameSpread * 100.0:F1}% (~{m.EstimatedLux:F1} Lux)";
+        string lightSrcFlag = m.LightSourceInView ? " | isik-kaynagi=1" : "";
+        return $"Exp={expStr} | Bracket={bracketStr} | Clipped={m.ClippedFraction * 100.0:F1}%{lightSrcFlag} | RawY={m.RawUnnormalizedY:F1} | BaseY={m.BaseEffectiveY:F1} | EffectiveY={effStr} | Spread={m.FrameSpread * 100.0:F1}% (~{m.EstimatedLux:F1} Lux)";
     }
 
     private static void Log(AppConfig config, string line)

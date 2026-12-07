@@ -91,11 +91,19 @@ internal sealed class IosSettingRow : Control
     {
         if (_rightControl is not null)
         {
+            _rightControl.SizeChanged -= OnRightControlSizeChanged;
             Controls.Remove(_rightControl);
         }
         _rightControl = control;
+        _rightControl.SizeChanged += OnRightControlSizeChanged;
         Controls.Add(control);
         LayoutRightControl();
+    }
+
+    private void OnRightControlSizeChanged(object? sender, EventArgs e)
+    {
+        LayoutRightControl();
+        Invalidate();
     }
 
     protected override void OnResize(EventArgs e)

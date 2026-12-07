@@ -41,6 +41,10 @@ public sealed class LuxCurvePoint
 
 public sealed class AppConfig
 {
+    public const int CurrentMeasurementScaleVersion = 2;
+
+    // Schema version for sensor luminance scale (1 = legacy -5 exposure, 2 = -3 exposure scale)
+    public int MeasurementScaleVersion { get; set; } = CurrentMeasurementScaleVersion;
     // "auto" (detect OS display language), "en", or "tr"
     public string Language { get; set; } = "auto";
     // "auto" (follow Windows app mode), "light", or "dark"
@@ -54,8 +58,8 @@ public sealed class AppConfig
     public bool WaitForStableExposure { get; set; } = true;
     public double StabilityThresholdY { get; set; } = 1.2;
     public bool UseFixedExposureIfSupported { get; set; } = true;
-    public int FixedExposureLog2Sec { get; set; } = -5; // 2^-5 = 1/32 sec
-    public bool LowLightExtensionEnabled { get; set; } = false;
+    public int FixedExposureLog2Sec { get; set; } = -3; // 2^-3 = 1/8 sec
+    public bool LowLightExtensionEnabled { get; set; } = true;
     public bool LockBacklightAndWhiteBalance { get; set; } = true;
     public int PeripheryWeightPercent { get; set; } = 75; // % weight on upper/outer room area vs center
 
@@ -88,12 +92,20 @@ public sealed class AppConfig
     public List<SensorCalibrationPoint> SensorCurve { get; set; } = CreateDefaultSensorCurve();
 
     public static List<SensorCalibrationPoint> CreateDefaultSensorCurve() =>
-    [
-        new(0.0, 10, I18n.T("0 Lux (Dark)", "0 Lux (Karanlık)")),
-        new(24.0, 40, I18n.T("~15-20 Lux (Dim Room)", "~15-20 Lux (Loş Oda)")),
-        new(46.5, 70, I18n.T("44 Lux (Normal Indoor)", "44 Lux (Normal Oda)")),
-        new(64.0, 100, I18n.T("80+ Lux (Bright)", "80+ Lux (Aydınlık)"))
-    ];
+        CreateDefaultSensorCurve(10, 100);
+
+    public static List<SensorCalibrationPoint> CreateDefaultSensorCurve(int minBrightness, int maxBrightness)
+    {
+        int minBr = Math.Clamp(minBrightness, 0, 100);
+        int maxBr = Math.Clamp(maxBrightness, minBr, 100);
+        return
+        [
+            new(0.0, minBr, I18n.T("Dark", "Karanlık")),
+            new(20.0, Math.Clamp(40, minBr, maxBr), I18n.T("Desk lamp", "Masa lambası")),
+            new(70.0, Math.Clamp(70, minBr, maxBr), I18n.T("Room light", "Oda ışığı")),
+            new(180.0, maxBr, I18n.T("Bright", "Aydınlık"))
+        ];
+    }
 
     // Lux -> Screen Brightness (%) table (used when Mode == EstimatedLux)
     public List<LuxCurvePoint> LuxBrightnessCurve { get; set; } = CreateDefaultLuxCurve();
@@ -202,7 +214,10 @@ public sealed class AppConfig
                     var loaded = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
                     if (loaded is not null)
                     {
-                        loaded.Validate();
+                        if (!loaded.TryMigrateFromOldScale(json, ConfigPath, DataDirectory, RunState.ClearPendingLearnOnDisk))
+                        {
+                            loaded.Validate();
+                        }
                         return loaded;
                     }
                     isCorrupt = true;
@@ -252,11 +267,80 @@ public sealed class AppConfig
         return def;
     }
 
-    public void Save()
+    public void Save() => SaveTo(ConfigPath);
+
+    internal void SaveTo(string configPath)
     {
         Validate();
         string json = JsonSerializer.Serialize(this, JsonOptions);
-        AtomicFile.WriteAllText(ConfigPath, json, AtomicFile.Utf8NoBom);
+        AtomicFile.WriteAllText(configPath, json, AtomicFile.Utf8NoBom);
+    }
+
+    internal static int DetectJsonScaleVersion(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json, new JsonDocumentOptions
+            {
+                CommentHandling = JsonCommentHandling.Skip,
+                AllowTrailingCommas = true
+            });
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(nameof(MeasurementScaleVersion), out JsonElement prop) &&
+                prop.ValueKind == JsonValueKind.Number &&
+                prop.TryGetInt32(out int version))
+            {
+                return version;
+            }
+        }
+        catch
+        {
+            // Treat unreadable or missing version metadata as old scale
+        }
+        return 1;
+    }
+
+    internal bool TryMigrateFromOldScale(string rawJson, string configPath, string dataDirectory, Action? clearPendingLearn)
+    {
+        int detectedVersion = Math.Min(DetectJsonScaleVersion(rawJson), MeasurementScaleVersion);
+        if (detectedVersion >= CurrentMeasurementScaleVersion)
+        {
+            return false;
+        }
+
+        try
+        {
+            string backupPath = Path.Combine(dataDirectory, "config.olcek1-yedek.json");
+            if (!File.Exists(backupPath) && File.Exists(configPath))
+            {
+                File.Copy(configPath, backupPath, overwrite: false);
+            }
+        }
+        catch
+        {
+            // Ignore backup errors if folder is not writable
+        }
+
+        // Apply language and clamp Min/MaxBrightness before rebuilding localized default curve
+        Validate();
+
+        FixedExposureLog2Sec = -3;
+        LowLightExtensionEnabled = true;
+        SensorCurve = CreateDefaultSensorCurve(MinBrightness, MaxBrightness);
+        MeasurementScaleVersion = CurrentMeasurementScaleVersion;
+
+        clearPendingLearn?.Invoke();
+
+        try
+        {
+            SaveTo(configPath);
+        }
+        catch
+        {
+            // Ignore write errors so an unwritable folder never crashes startup
+        }
+
+        return true;
     }
 
     public void Validate()
@@ -277,7 +361,7 @@ public sealed class AppConfig
         WarmupFrames = Math.Clamp(WarmupFrames, 2, 40);
         SampleFrames = Math.Clamp(SampleFrames, 1, 25);
         StabilityThresholdY = Math.Clamp(StabilityThresholdY, 0.2, 10.0);
-        FixedExposureLog2Sec = Math.Clamp(FixedExposureLog2Sec, -11, -1);
+        FixedExposureLog2Sec = Math.Clamp(FixedExposureLog2Sec, -11, -2);
         PeripheryWeightPercent = Math.Clamp(PeripheryWeightPercent, 0, 100);
 
         MinBrightness = Math.Clamp(MinBrightness, 0, 100);
@@ -296,12 +380,7 @@ public sealed class AppConfig
 
         if (SensorCurve is null || SensorCurve.Count == 0)
         {
-            SensorCurve =
-            [
-                new(0.0, MinBrightness, I18n.T("0 Lux (Dark)", "0 Lux (Karanlık)")),
-                new(46.5, 70, I18n.T("44 Lux (Normal Indoor)", "44 Lux (Normal Oda)")),
-                new(64.0, MaxBrightness, I18n.T("80+ Lux (Bright)", "80+ Lux (Aydınlık)"))
-            ];
+            SensorCurve = CreateDefaultSensorCurve(MinBrightness, MaxBrightness);
         }
         else
         {
@@ -314,7 +393,7 @@ public sealed class AppConfig
             SensorCurve = SensorCurve.OrderBy(p => p.SensorY).ToList();
             if (!SensorCurve.Any(p => p.SensorY <= 0.001))
             {
-                SensorCurve.Insert(0, new SensorCalibrationPoint(0.0, MinBrightness, I18n.T("0 Lux (Dark)", "0 Lux (Karanlık)")));
+                SensorCurve.Insert(0, new SensorCalibrationPoint(0.0, MinBrightness, I18n.T("Dark", "Karanlık")));
             }
         }
 
@@ -478,7 +557,7 @@ public sealed class AppConfig
         SensorCurve ??= [];
         if (!SensorCurve.Any(p => p.SensorY <= 0.001))
         {
-            SensorCurve.Insert(0, new SensorCalibrationPoint(0.0, min, I18n.T("0 Lux (Dark)", "0 Lux (Karanlık)")));
+            SensorCurve.Insert(0, new SensorCalibrationPoint(0.0, min, I18n.T("Dark", "Karanlık")));
         }
         SensorCurve = ApplyCurveBounds(
             SensorCurve,

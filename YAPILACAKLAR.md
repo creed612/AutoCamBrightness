@@ -59,7 +59,21 @@ Akış: Antigravity kodlar → Claude inceler → kullanıcı en son sonucu ince
 - [x] 10.2 Parlak ışıkta kısa pozlama yalnız beyaza patlama (>%2 kırpılma) olunca
 - [x] 10.3 Karanlıkta uzun pozlama şimdilik KAPALI (LowLightExtensionEnabled=false) — eski hali karanlığı aydınlık ölçebiliyordu
 - [x] 10.4 Her log satırında pozlama/adım/kırpılma/yayılım
-- [ ] 10.5 AKŞAM testi: tam karanlık / tek lamba / fener açılı / oda ışığı — taban ölçüm karanlıkları ayırt ediyor mu? Etmiyorsa uzun pozlama piksel bazında doğrusallaştırılarak geri gelir
+- [x] 10.5a Gündüz loş testi (docs/olcumler/1-gunduz-los.txt): -5 pozlamada loş = 0,1 (kör); -3'te 18. Beyaz ekran %100 → +%30 (yüz aydınlanıyor), siyah ekran etkisiz. Küçük lamba gündüz etkisiz. Tavan lambası -5'te 78, -3'te kırpılma → kısa pozlamaya geçti.
+- [x] 10.5b p14 (7 Aralık) — kod bitti, incelendi, derlendi (0 hata), selftest OK:
+  - Taban pozlama -3; karanlıkta (<10) bir kez -2, sonuç ≤10'a sınırlı (oran 2,4); -1 yasak
+  - Lamba kameraya bakıyorsa (yüz <10, kırpılma %0,3–2) parlak hücreler+komşuları atılıp çevre medyanı; log'da isik-kaynagi=1
+  - Yeni varsayılan eğri: 0→Min, 20→40, 70→70, 180→Max
+  - Eski config ilk açılışta bir kez taşınır: yedek config.olcek1-yedek.json, eğri sıfırlanır, diğer ayarlar korunur
+  - Canlı denenmedi (kamera ölçümü yok). Küçük eksik: Gelişmiş sayfasındaki pozlama kutusu hâlâ -1'e izin veriyor (kayıtta -2'ye kırpılıyor)
+- [ ] Akşam: kalibrasyon (karanlık / ders masası / tavan lambası) — değerler kontrol yerine geçer
+- [ ] 10.5 AKŞAM testi (docs/olcumler/2-aksam-los.txt, 3-karanlik.txt) — betik scratchpad\olc2.ps1 (-5 ve -3, 3'er ölçüm): tam karanlık / tek lamba / fener açılı / oda ışığı — taban ölçüm karanlıkları ayırt ediyor mu? Etmiyorsa uzun pozlama piksel bazında doğrusallaştırılarak geri gelir
+- [x] 10.5 Akşam sonuçları (2-aksam-los.txt, 3-karanlik.txt):
+  - Tam karanlık: -5 ve -3'te 0 (beyaz ekran %100 → 0,4)
+  - Küçük lamba arkadan yüze: 0 | 45° açılı: -3'te 0,7 | 25° kameraya: -3'te ~30 (%1,5 kırpılma, parlama — yanıltıcı)
+  - Tavan lambası: -5'te 12–20 (oynak), -3'te 69–75
+  - Ders masası (lamba yalnız masada, gerçek kullanım; ekran %100): -5 → 0 | -3 → ~20 | -2 → ~48 | -1 → ~25 (-1, -2'den düşük: sürücü sınırı, kullanılmaz)
+  - Sonuç: -5 karanlıkta kör; -3 karanlık / ders masası / tavan lambasını ayırıyor; -2 karanlıkta en hassas
 - Betik: scratchpad\dongu.ps1 (3,5 dk dry-run döngüsü)
 
 ## Paket 11 — Görüşme koruması — BİTTİ, canlı doğrulandı

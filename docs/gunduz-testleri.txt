@@ -18,3 +18,8 @@
 14:43:17 [fener-dogrudan+lamba] Sabit Manuel (-5, Adım=0) | Temel=123,2 | Efektif=123,2 (0..255) | Kirpilan=%0,9 | ~1184,6 lux | hedef %100
 14:43:19 [fener-dogrudan+lamba] Sabit Manuel (-5, Adım=0) | Temel=123,4 | Efektif=123,4 (0..255) | Kirpilan=%0,9 | ~1190,9 lux | hedef %100
 14:43:21 [fener-dogrudan+lamba] Sabit Manuel (-5, Adım=0) | Temel=122,5 | Efektif=122,5 (0..255) | Kirpilan=%0,8 | ~1160,1 lux | hedef %100
+16:00:34 [perde-kapali-los] Sabit Manuel (-5, Adım=0) | Temel=0,1 | Efektif=0,1 (0..255) | Kirpilan=%0,0 | ~0,0 lux | hedef %0
+16:00:36 [perde-kapali-los] Sabit Manuel (-5, Adım=0) | Temel=0,1 | Efektif=0,1 (0..255) | Kirpilan=%0,0 | ~0,0 lux | hedef %0
+16:00:38 [perde-kapali-los] Sabit Manuel (-5, Adım=0) | Temel=0,1 | Efektif=0,1 (0..255) | Kirpilan=%0,0 | ~0,0 lux | hedef %0
+16:00:40 [perde-kapali-los] Sabit Manuel (-5, Adım=0) | Temel=0,1 | Efektif=0,1 (0..255) | Kirpilan=%0,0 | ~0,0 lux | hedef %0
+16:00:42 [perde-kapali-los] Sabit Manuel (-5, Adım=0) | Temel=0,1 | Efektif=0,1 (0..255) | Kirpilan=%0,0 | ~0,0 lux | hedef %0

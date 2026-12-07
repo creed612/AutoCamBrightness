@@ -200,6 +200,8 @@ internal sealed class SchedulePage : UserControl
         }
     }
 
+    public void RefreshFromConfig() => LoadFromConfig();
+
     public void SyncTaskStatus(bool startupWakeOn, bool periodicTaskOn, string? feedback = null, bool isError = false)
     {
         _startupWakeOn = startupWakeOn;
@@ -212,6 +214,7 @@ internal sealed class SchedulePage : UserControl
         {
             _tglAutoWake.SetChecked(startupWakeOn, animate: IsHandleCreated, raiseEvent: false);
             _tglPeriodic.SetChecked(_config.PeriodicEnabled, animate: IsHandleCreated, raiseEvent: false);
+            _numInterval.SetValue(Math.Clamp(_config.PeriodicIntervalMinutes, 1, 240), false);
             UpdatePeriodicEnabledState();
         }
         finally
